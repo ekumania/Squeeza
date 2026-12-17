@@ -6,8 +6,9 @@
 //! digital group are compressed, and each group's shrink ratio is applied to all
 //! of that group's bytes (see `analyze` for how bytes are assigned to pages).
 
-use super::analyze::{analyze, spread, Analysis};
+use super::analyze::{analyze, analyze_doc, spread, Analysis};
 use super::{run_once, Error, Settings, TempFile};
+use lopdf::Document;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +24,27 @@ pub struct Estimate {
     pub pages: Option<u32>,
     pub scanned_pages: Option<u32>,
     pub jbig2: bool,
+    /// Target-size mode with splitting: the size at the split level, which is
+    /// what gets cut into parts. See `parts` for turning it into a part count.
+    pub split_estimated: Option<u64>,
+    /// …the bytes every part carries besides its pages (fonts, structure)…
+    pub split_overhead: Option<u64>,
+    /// …and the biggest page at the split level. When it does not fit in a part
+    /// with the overhead, the 36 dpi version (`estimated`) is split instead.
+    pub split_biggest_page: Option<u64>,
+}
+
+/// About how many parts a file of `split_estimated` bytes and `pages` pages
+/// makes at `target` bytes a part, when every part carries `overhead` bytes
+/// besides its pages. Parts rarely fill up completely, as pages cannot be cut,
+/// so each is counted at 95% of the target; and no part has less than a page.
+/// `None` when the overhead alone takes up a part.
+/// The app page works out the count itself, the same way, as the target is typed.
+#[cfg(test)]
+pub fn parts(split_estimated: u64, overhead: u64, pages: u32, target: u64) -> Option<u64> {
+    let room = (target as f64 * 0.95) as u64;
+    let per_part = room.checked_sub(overhead).filter(|r| *r > 0)?;
+    Some(split_estimated.saturating_sub(overhead).div_ceil(per_part).clamp(1, pages.max(1) as u64))
 }
 
 /// When to compress the whole file instead of sampling.
@@ -52,25 +74,109 @@ pub fn estimate_with(
 ) -> Result<Estimate, Error> {
     let original = std::fs::metadata(input)?.len();
     let analysis = analyze(input);
-    let mut result = Estimate {
-        original,
-        estimated: original,
-        exact: false,
-        pages: analysis.as_ref().map(|a| a.pages),
-        scanned_pages: analysis.as_ref().map(|a| a.scanned_pages),
-        jbig2: analysis.as_ref().is_some_and(|a| a.jbig2),
-    };
+    estimate_from(gs, input, settings, cancel, limits, analysis.as_ref(), original)
+}
 
-    let sampled = match &analysis {
-        Some(a) if a.pages > limits.full_run_max_pages && original > limits.full_run_max_bytes => a,
-        _ => {
-            result.estimated = run_to_scratch(gs, input, settings, None, cancel)?;
-            result.exact = true;
-            return Ok(result);
+fn estimate_from(
+    gs: &Path,
+    input: &Path,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    limits: Limits,
+    analysis: Option<&Analysis>,
+    original: u64,
+) -> Result<Estimate, Error> {
+    let run = run(gs, input, settings, cancel, limits, analysis, original, false)?;
+    Ok(Estimate {
+        original,
+        estimated: run.estimated,
+        exact: run.exact,
+        pages: analysis.map(|a| a.pages),
+        scanned_pages: analysis.map(|a| a.scanned_pages),
+        jbig2: analysis.is_some_and(|a| a.jbig2),
+        split_estimated: None,
+        split_overhead: None,
+        split_biggest_page: None,
+    })
+}
+
+/// Target-size mode with splitting: `estimated` is the size at the strongest
+/// settings (is the target in reach?), `split_estimated` the size at the split
+/// level (how many parts if it is not).
+pub fn estimate_split(
+    gs: &Path,
+    input: &Path,
+    strongest: &Settings,
+    split_level: &Settings,
+    cancel: &AtomicBool,
+) -> Result<Estimate, Error> {
+    estimate_split_with(gs, input, strongest, split_level, cancel, Limits::default())
+}
+
+pub fn estimate_split_with(
+    gs: &Path,
+    input: &Path,
+    strongest: &Settings,
+    split_level: &Settings,
+    cancel: &AtomicBool,
+    limits: Limits,
+) -> Result<Estimate, Error> {
+    let original = std::fs::metadata(input)?.len();
+    let analysis = analyze(input);
+    let mut e = estimate_from(gs, input, strongest, cancel, limits, analysis.as_ref(), original)?;
+    let split = run(gs, input, split_level, cancel, limits, analysis.as_ref(), e.original, true)?;
+    // Measured on the compressed file when there is one; otherwise the original's
+    // fonts, which Ghostscript carries over or subsets (so this errs on the side
+    // of more parts).
+    let overhead = split
+        .overhead
+        .or_else(|| analysis.as_ref().map(Analysis::part_overhead))
+        .unwrap_or(super::analyze::BARE_PDF_BYTES);
+    e.split_estimated = Some(split.estimated);
+    e.split_overhead = Some(overhead.min(split.estimated));
+    e.split_biggest_page = split.biggest_page;
+    Ok(e)
+}
+
+struct Run {
+    estimated: u64,
+    exact: bool,
+    /// What each part of the compressed file would carry besides its pages, when
+    /// the file was made whole and `measure_overhead` asked for it.
+    overhead: Option<u64>,
+    /// The compressed file's biggest page: measured, or estimated from the samples.
+    biggest_page: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    gs: &Path,
+    input: &Path,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    limits: Limits,
+    analysis: Option<&Analysis>,
+    original: u64,
+    measure_overhead: bool,
+) -> Result<Run, Error> {
+    match analysis {
+        Some(a) if a.pages > limits.full_run_max_pages && original > limits.full_run_max_bytes => {
+            let (estimated, biggest) = sampled_estimate(gs, input, settings, cancel, a, original, limits)?;
+            Ok(Run { estimated, exact: false, overhead: None, biggest_page: Some(biggest) })
         }
-    };
-    result.estimated = sampled_estimate(gs, input, settings, cancel, sampled, original, limits)?;
-    Ok(result)
+        _ => {
+            let (size, file) = scratch_run(gs, input, settings, None, cancel)?;
+            let measured = measure_overhead
+                .then(|| Document::load(&file.0).ok().and_then(|d| analyze_doc(&d)))
+                .flatten();
+            Ok(Run {
+                estimated: size,
+                exact: true,
+                overhead: measured.as_ref().map(Analysis::part_overhead),
+                biggest_page: measured.as_ref().map(Analysis::biggest_page),
+            })
+        }
+    }
 }
 
 fn sampled_estimate(
@@ -81,7 +187,7 @@ fn sampled_estimate(
     a: &Analysis,
     original: u64,
     limits: Limits,
-) -> Result<u64, Error> {
+) -> Result<(u64, u64), Error> {
     // Shared bytes (fonts, structure) are spread evenly over the pages, on both
     // the input side and the sample side, so they shrink at the group's ratio.
     let shared_per_page = a.shared_bytes(original) as f64 / a.pages.max(1) as f64;
@@ -105,6 +211,7 @@ fn sampled_estimate(
     }
 
     let mut estimated = 0.0;
+    let mut biggest: f64 = 0.0;
     for group in groups {
         if group.is_empty() {
             continue;
@@ -125,10 +232,12 @@ fn sampled_estimate(
         }
         for (rank, page) in by_size.iter().enumerate() {
             let nearest = ratios.iter().min_by_key(|(r, _)| r.abs_diff(rank)).map_or(1.0, |(_, ratio)| *ratio);
-            estimated += nearest * bytes_of(&[*page]);
+            let page_estimate = nearest * bytes_of(&[*page]);
+            estimated += page_estimate;
+            biggest = biggest.max(page_estimate);
         }
     }
-    Ok(estimated.round() as u64)
+    Ok((estimated.round() as u64, biggest.round() as u64))
 }
 
 /// Compresses into a scratch file in the temp folder and returns its size.
@@ -140,10 +249,22 @@ fn run_to_scratch(
     page_list: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<u64, Error> {
+    scratch_run(gs, input, settings, page_list, cancel).map(|(size, _)| size)
+}
+
+/// Like `run_to_scratch`, handing back the scratch file too (deleted when dropped).
+fn scratch_run(
+    gs: &Path,
+    input: &Path,
+    settings: &Settings,
+    page_list: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(u64, TempFile), Error> {
     let scratch_dir = std::env::temp_dir().join("squeeza");
     std::fs::create_dir_all(&scratch_dir)?;
     let tmp = TempFile::next_to(&scratch_dir.join("estimate.pdf"));
-    run_once(gs, input, &tmp.0, settings, page_list, cancel, |_, _| {})
+    let size = run_once(gs, input, &tmp.0, settings, page_list, cancel, |_, _| {})?;
+    Ok((size, tmp))
 }
 
 #[cfg(test)]
@@ -216,4 +337,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn part_count_follows_size_overhead_and_target() {
+        assert_eq!(parts(1_000_000, 0, 50, 1_000_000), Some(2), "a full-size file does not fit 95%");
+        assert_eq!(parts(900_000, 0, 50, 1_000_000), Some(1));
+        assert_eq!(parts(10_000_000, 50_000, 50, 1_000_000), Some(12), "9.95 MB in 900 KB parts");
+        assert_eq!(parts(10, 0, 50, 1_000_000), Some(1));
+        assert_eq!(parts(10_000_000, 0, 4, 1_000_000), Some(4), "no part has less than a page");
+        assert_eq!(parts(10_000_000, 960_000, 50, 1_000_000), None);
+    }
+
+    /// The part count the page shows: like `compress_to_target_or_split`, the Medium
+    /// version is split if its biggest page fits in a part, else the 36 dpi one.
+    fn expected_parts(e: &Estimate, target: u64) -> Option<u64> {
+        let (overhead, biggest) = (e.split_overhead?, e.split_biggest_page?);
+        let fits = biggest + overhead <= (target as f64 * 0.97) as u64;
+        let size = if fits { e.split_estimated? } else { e.estimated };
+        parts(size, overhead, e.pages?, target)
+    }
+
+    /// Estimates with splitting on, then splits for real, and compares the part counts.
+    fn check_split_estimate(name: &str, ps: &str, limits: Limits) {
+        let Some((gs, d)) = setup(name) else { return };
+        let input = make_pdf(&gs, &d, "book.pdf", ps, &[]);
+        let strongest = crate::engine::target::settings_for(crate::engine::target::MIN_DPI);
+        let split_level = crate::engine::split::SPLIT_LEVEL.settings();
+        let e = estimate_split_with(&gs, &input, &strongest, &split_level, &AtomicBool::new(false), limits).unwrap();
+        let (split_estimated, overhead) = (e.split_estimated.unwrap(), e.split_overhead.unwrap());
+        // Targets come from the real strongest size: what is checked here is the part
+        // count, and the sampled estimate of tiny 36 dpi pages runs high.
+        let real_strongest = run_to_scratch(&gs, &input, &strongest, None, &AtomicBool::new(false)).unwrap();
+        eprintln!("{name}: strongest estimated {} real {real_strongest}", e.estimated);
+        assert!(split_estimated > e.estimated, "{e:?}");
+
+        let real_medium = run_to_scratch(&gs, &input, &split_level, None, &AtomicBool::new(false)).unwrap();
+        let error = split_estimated as f64 / real_medium as f64 - 1.0;
+        assert!(error.abs() < 0.15, "split estimate {split_estimated} vs real {real_medium}");
+
+        // Just out of reach, and far out of reach.
+        for share in [0.9, 0.3] {
+            let target = (real_strongest as f64 * share) as u64;
+            let guessed = expected_parts(&e, target).unwrap();
+            let output = output_path(&input, &format!("_{share}"));
+            let outcome = crate::engine::split::compress_to_target_or_split(
+                &gs, &input, &output, target, &AtomicBool::new(false), |_| {},
+            )
+            .unwrap();
+            let Outcome::Split { parts: real, .. } = outcome else { panic!("{outcome:?}") };
+            eprintln!(
+                "{name} {share}: overhead {overhead}, biggest page {:?}, guessed {guessed} parts, made {} ({:?})",
+                e.split_biggest_page,
+                real.len(),
+                real.iter().map(|p| p.size).collect::<Vec<_>>()
+            );
+            let made = real.len() as u64;
+            assert!(real.iter().all(|p| !p.over), "{real:?}");
+            if e.exact {
+                assert!(guessed.abs_diff(made) <= 1, "guessed {guessed}, made {made}");
+            } else {
+                // Sampling tiny 36 dpi pages runs high (each sample carries a whole
+                // file's fixed bytes), so the count may too, but never low; with the
+                // real size in place of the sampled one, it is close.
+                let real_size = Estimate { estimated: real_strongest, split_estimated: Some(real_medium), ..e.clone() };
+                let from_real = expected_parts(&real_size, target).unwrap();
+                assert!(guessed >= made, "guessed {guessed}, made {made}");
+                assert!(from_real.abs_diff(made) <= 1, "from real sizes {from_real}, made {made}");
+            }
+        }
+    }
+
+    #[test]
+    fn whole_file_split_estimate_predicts_parts() {
+        check_split_estimate("estimate-split", crate::engine::split::tests::BOOK_PS, Limits::default());
+    }
+
+    #[test]
+    fn sampled_split_estimate_predicts_parts() {
+        let force_sampling = Limits { full_run_max_pages: 0, full_run_max_bytes: 0, sample_pages_per_group: 3 };
+        check_split_estimate("estimate-split-sampled", &long_mixed_ps(), force_sampling);
+    }
 }

@@ -8,7 +8,7 @@
 //! well under the limit gain pages, a couple of times at most. A part of one
 //! page that is still too big is kept and flagged `over`.
 
-use super::analyze::analyze_doc;
+use super::analyze::{analyze_doc, Analysis};
 use super::target::{search, settings_for, Done, Try, MIN_DPI};
 use super::{run_once, Error, Level, Outcome, Progress, TempFile};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -47,7 +47,7 @@ const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"]
 const SPLIT_PASSES: u32 = 3;
 /// Splitting already gets the file under the target, so it need not be squeezed
 /// to 36 dpi, which is barely readable.
-const SPLIT_LEVEL: Level = Level::Medium;
+pub const SPLIT_LEVEL: Level = Level::Medium;
 
 /// Like `target::compress_to_target`, but when even the strongest settings stay
 /// above `target`, compresses at `SPLIT_LEVEL` and splits the result into parts
@@ -81,17 +81,19 @@ pub fn compress_to_target_or_split(
     let medium_size = run_once(gs, input, &medium.0, &SPLIT_LEVEL.settings(), None, cancel, |page, total| {
         on_progress(Progress { page, total, pass: 2, passes: SPLIT_PASSES })
     })?;
-    // Split the smallest version there is: Ghostscript can make some files bigger.
-    let source = if medium_size < original {
-        &medium.0
-    } else if size < original {
-        &strongest.0
-    } else {
-        input
+    // Split the Medium version, unless its biggest page would not fit in a part
+    // (sharp scans): then the 36 dpi version from pass 1, which is the closest
+    // to fitting. Ghostscript can make some files bigger: never split those.
+    let medium = (medium_size < original).then(|| Loaded::open(&medium.0)).transpose()?;
+    let source = match medium {
+        Some(m) if fits(&m.analysis, target) || size >= original => m,
+        _ if size < original => Loaded::open(&strongest.0)?,
+        Some(m) => m,
+        None => Loaded::open(input)?,
     };
 
     // Pass 3: split.
-    let parts = split(source, output, target, cancel, |page, total| {
+    let parts = split_loaded(source, output, target, cancel, |page, total| {
         on_progress(Progress { page, total: Some(total), pass: 3, passes: SPLIT_PASSES })
     })?;
     Ok(Outcome::Split { parts, original, target })
@@ -104,16 +106,44 @@ pub fn compress_to_target_or_split(
 /// Nothing is written next to `base` until every part is done, so a cancel or
 /// an error leaves no partial set behind. `on_part(last_page, pages)` is
 /// called after each part.
+#[cfg(test)]
 pub fn split(
     source: &Path,
     base: &Path,
     limit: u64,
     cancel: &AtomicBool,
+    on_part: impl FnMut(u32, u32),
+) -> Result<Vec<Part>, Error> {
+    split_loaded(Loaded::open(source)?, base, limit, cancel, on_part)
+}
+
+/// Whether every page of the file fits in a part of `limit` bytes, with what each part carries besides.
+pub fn fits(analysis: &Analysis, limit: u64) -> bool {
+    analysis.biggest_page() + analysis.part_overhead() <= (limit as f64 * AIM) as u64
+}
+
+/// A PDF read for splitting.
+struct Loaded {
+    doc: Document,
+    analysis: Analysis,
+}
+
+impl Loaded {
+    fn open(path: &Path) -> Result<Self, Error> {
+        let doc = Document::load(path).map_err(|e| Error::Io(format!("cannot read the compressed PDF: {e}")))?;
+        let analysis = analyze_doc(&doc).ok_or_else(|| Error::Io("the compressed PDF is encrypted".into()))?;
+        Ok(Loaded { doc, analysis })
+    }
+}
+
+fn split_loaded(
+    source: Loaded,
+    base: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
     mut on_part: impl FnMut(u32, u32),
 ) -> Result<Vec<Part>, Error> {
-    let mut doc = Document::load(source).map_err(|e| Error::Io(format!("cannot read the compressed PDF: {e}")))?;
-    let file_size = fs::metadata(source)?.len();
-    let analysis = analyze_doc(&doc).ok_or_else(|| Error::Io("the compressed PDF is encrypted".into()))?;
+    let Loaded { mut doc, analysis } = source;
     if let Ok(catalog) = doc.catalog_mut() {
         for key in CATALOG_DROPS {
             catalog.remove(key);
@@ -122,9 +152,9 @@ pub fn split(
     let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
     let total = page_ids.len() as u32;
     let page_bytes = &analysis.page_bytes;
-    // What each part carries besides its pages. Starts from the whole file's
-    // shared bytes, then follows what the parts actually measure.
-    let mut overhead = analysis.shared_bytes(file_size);
+    // What each part carries besides its pages. Starts from the fonts, then
+    // follows what the parts actually measure.
+    let mut overhead = analysis.part_overhead();
     let sum = |first: u32, last: u32| -> u64 { page_bytes[first as usize - 1..last as usize].iter().sum() };
     // The last page of a part from `first` whose guessed size stays within the aim.
     let guess = |first: u32, overhead: u64| -> u32 {
@@ -332,7 +362,7 @@ fn part_paths(base: &Path, count: usize) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::target::MAX_PASSES;
     use crate::engine::tests::{make_pdf, no_temp_files_left, setup, MIXED_PS};
@@ -340,7 +370,7 @@ mod tests {
 
     /// 30 pages: every fifth is text, the rest noisy images (each its own seed, so
     /// Ghostscript cannot share them). Two bookmarks, and a link on page 1 to page 30.
-    const BOOK_PS: &str = "%!PS
+    pub(crate) const BOOK_PS: &str = "%!PS
 /scan { srand /w 200 def /h 260 def /row w 3 mul string def
   gsave 612 792 scale
   w h 8 [w 0 0 h neg 0 h] { 0 1 w 3 mul 1 sub { row exch rand -16 bitshift 63 and 128 add put } for row }

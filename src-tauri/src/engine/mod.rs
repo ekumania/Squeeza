@@ -4,8 +4,6 @@ pub mod analyze;
 pub mod estimate;
 pub mod ghostscript;
 mod paths;
-// Wired into the compress commands in the next step of plan-step-3.
-#[allow(dead_code)]
 pub mod split;
 pub mod target;
 

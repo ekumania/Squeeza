@@ -41,8 +41,13 @@ impl Jobs {
 enum Mode {
     /// A quality preset.
     Level { level: Level },
-    /// As close under this many bytes as possible.
-    Target { bytes: u64 },
+    /// As close under this many bytes as possible. With `split`, a file that
+    /// cannot get that small is cut into parts of at most this many bytes.
+    Target {
+        bytes: u64,
+        #[serde(default)]
+        split: bool,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -65,7 +70,8 @@ fn ghostscript_path() -> Option<String> {
     engine::ghostscript::locate().map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Compresses one file next to the original as `<name>_compressed.pdf`.
+/// Compresses one file next to the original as `<name>_compressed.pdf`
+/// (or `<name>_compressed_part1.pdf`, … when it is split).
 /// Sends `compress-progress` events while it runs.
 #[tauri::command]
 async fn compress_file(
@@ -87,8 +93,11 @@ async fn compress_file(
         };
         match mode {
             Mode::Level { level } => engine::compress(&gs, &input, &output, &level.settings(), &cancel, report),
-            Mode::Target { bytes } => {
+            Mode::Target { bytes, split: false } => {
                 engine::target::compress_to_target(&gs, &input, &output, bytes, &cancel, report)
+            }
+            Mode::Target { bytes, split: true } => {
+                engine::split::compress_to_target_or_split(&gs, &input, &output, bytes, &cancel, report)
             }
         }
     })
@@ -111,7 +120,9 @@ fn estimate_key(path: &str) -> String {
 
 /// The expected size after compressing with `mode`, without touching the file.
 /// For a target size, the estimate is the smallest the file can get (the
-/// strongest settings), which tells whether the target is reachable.
+/// strongest settings), which tells whether the target is reachable. With
+/// splitting on, `splitEstimated` and `splitOverhead` also say how big the file
+/// to be split is, from which the page works out the number of parts.
 #[tauri::command]
 async fn estimate_file(jobs: State<'_, Jobs>, path: String, mode: Mode) -> Result<engine::estimate::Estimate, Error> {
     let gs = engine::ghostscript::locate().ok_or(Error::GhostscriptNotFound)?;
@@ -120,13 +131,17 @@ async fn estimate_file(jobs: State<'_, Jobs>, path: String, mode: Mode) -> Resul
     let flag = cancel.clone();
 
     let input = PathBuf::from(&path);
-    let settings = match mode {
-        Mode::Level { level } => level.settings(),
-        Mode::Target { .. } => engine::target::settings_for(engine::target::MIN_DPI),
-    };
-    let result = tauri::async_runtime::spawn_blocking(move || engine::estimate::estimate(&gs, &input, &settings, &cancel))
-        .await
-        .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
+    let strongest = engine::target::settings_for(engine::target::MIN_DPI);
+    let result = tauri::async_runtime::spawn_blocking(move || match mode {
+        Mode::Level { level } => engine::estimate::estimate(&gs, &input, &level.settings(), &cancel),
+        Mode::Target { split: false, .. } => engine::estimate::estimate(&gs, &input, &strongest, &cancel),
+        Mode::Target { split: true, .. } => {
+            let split_level = engine::split::SPLIT_LEVEL.settings();
+            engine::estimate::estimate_split(&gs, &input, &strongest, &split_level, &cancel)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
 
     jobs.finish(&key, &flag);
     result

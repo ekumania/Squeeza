@@ -23,13 +23,51 @@ pub struct Analysis {
     /// Some images use JBIG2, which Ghostscript cannot write: they are re-encoded
     /// to a bigger format, so these files often shrink little or not at all.
     pub jbig2: bool,
+    /// Bytes of embedded font programs. Every part of a split file carries the
+    /// fonts its pages use, so this is most of what a part costs besides pages.
+    #[serde(skip)]
+    pub font_bytes: u64,
 }
+
+/// What a PDF of a few pages and no fonts takes: header, catalog, page tree,
+/// info, cross-reference table.
+pub const BARE_PDF_BYTES: u64 = 2_000;
 
 impl Analysis {
     /// File bytes not tied to any one page: fonts, shared images, structure.
     pub fn shared_bytes(&self, file_size: u64) -> u64 {
         file_size.saturating_sub(self.page_bytes.iter().sum())
     }
+
+    /// What every part of a split file carries besides its pages, at most.
+    pub fn part_overhead(&self) -> u64 {
+        self.font_bytes + BARE_PDF_BYTES
+    }
+
+    /// The bytes of the biggest page.
+    pub fn biggest_page(&self) -> u64 {
+        self.page_bytes.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// Sum of the embedded font programs, each counted once.
+fn font_bytes(doc: &Document) -> u64 {
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    for object in doc.objects.values() {
+        let Ok(dict) = object.as_dict() else { continue };
+        if !dict.get(b"Type").and_then(Object::as_name).is_ok_and(|t| t == b"FontDescriptor") {
+            continue;
+        }
+        for key in [&b"FontFile"[..], b"FontFile2", b"FontFile3"] {
+            if let Ok(id) = dict.get(key).and_then(Object::as_reference)
+                && seen.insert(id)
+            {
+                total += doc.get_object(id).and_then(Object::as_stream).map_or(0, |s| s.content.len() as u64);
+            }
+        }
+    }
+    total
 }
 
 /// A scanned page: one image holds at least this share of the page's bytes…
@@ -93,6 +131,7 @@ pub fn analyze_doc(doc: &Document) -> Option<Analysis> {
         scanned,
         scan_dpi,
         jbig2,
+        font_bytes: font_bytes(doc),
     })
 }
 
