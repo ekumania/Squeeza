@@ -9,7 +9,7 @@
 //! page that is still too big is kept and flagged `over`.
 
 use super::analyze::{analyze_doc, Analysis};
-use super::target::{search, settings_for, Done, Try, MIN_DPI};
+use super::target::{settings_for, MIN_DPI};
 use super::{run_once, Error, Level, Outcome, Progress, TempFile};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Serialize;
@@ -42,16 +42,23 @@ const CATALOG_DROPS: [&[u8]; 6] = [b"Outlines", b"PageLabels", b"OpenAction", b"
 /// Page attributes a page may inherit from the nodes above it in the page tree.
 const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 
-/// How many runs a file that gets split takes: the check at the strongest
-/// settings, the compression at `SPLIT_LEVEL`, and the split itself.
-const SPLIT_PASSES: u32 = 3;
-/// Splitting already gets the file under the target, so it need not be squeezed
-/// to 36 dpi, which is barely readable.
+/// How many runs a file that gets split takes: the compression at `SPLIT_LEVEL`
+/// and the split itself. One more, at the strongest settings, when some page
+/// is too big for a part even at `SPLIT_LEVEL` (see `compress_to_target_or_split`).
+const SPLIT_PASSES: u32 = 2;
+/// Splitting gets the file under the target without squeezing every image to
+/// 36 dpi, which is barely readable.
 pub const SPLIT_LEVEL: Level = Level::Medium;
 
-/// Like `target::compress_to_target`, but when even the strongest settings stay
-/// above `target`, compresses at `SPLIT_LEVEL` and splits the result into parts
-/// of at most `target` bytes, named after `output` (see `split`).
+/// Target-size mode with splitting: compresses once at `SPLIT_LEVEL` and, if
+/// the result is still above `target`, splits it into parts of at most
+/// `target` bytes, named after `output` (see `split`). Unlike
+/// `target::compress_to_target` it never searches for the strongest settings
+/// that fit: a file is either compressed at `SPLIT_LEVEL` or split.
+///
+/// The one exception is a page too big for a part even at `SPLIT_LEVEL` (sharp
+/// scans): then the file is also compressed at the strongest settings, and that
+/// version is used instead, whole if it fits the target, otherwise split.
 pub fn compress_to_target_or_split(
     gs: &Path,
     input: &Path,
@@ -64,39 +71,50 @@ pub fn compress_to_target_or_split(
     if original <= target {
         return Ok(Outcome::AlreadySmall { original, target });
     }
+    let mut passes = SPLIT_PASSES;
 
-    // Pass 1: can the strongest settings reach the target at all?
-    let strongest = TempFile::next_to(output);
-    let size = run_once(gs, input, &strongest.0, &settings_for(MIN_DPI), None, cancel, |page, total| {
-        on_progress(Progress { page, total, pass: 1, passes: SPLIT_PASSES })
-    })?;
-    if size <= target {
-        // Yes: search as usual, with this run as its first pass.
-        let done = Done { tried: Try { dpi: MIN_DPI, size }, file: strongest };
-        return search(gs, input, output, target, original, Some(done), cancel, on_progress);
-    }
-
-    // Pass 2: compress the whole file for splitting.
+    // Pass 1: compress once at SPLIT_LEVEL.
     let medium = TempFile::next_to(output);
     let medium_size = run_once(gs, input, &medium.0, &SPLIT_LEVEL.settings(), None, cancel, |page, total| {
-        on_progress(Progress { page, total, pass: 2, passes: SPLIT_PASSES })
+        on_progress(Progress { page, total, pass: 1, passes })
     })?;
-    // Split the Medium version, unless its biggest page would not fit in a part
-    // (sharp scans): then the 36 dpi version from pass 1, which is the closest
-    // to fitting. Ghostscript can make some files bigger: never split those.
+    if medium_size <= target {
+        return keep_whole(medium, output, original, medium_size);
+    }
+    // Ghostscript can make some files bigger: never split those.
     let medium = (medium_size < original).then(|| Loaded::open(&medium.0)).transpose()?;
+
     let source = match medium {
-        Some(m) if fits(&m.analysis, target) || size >= original => m,
-        _ if size < original => Loaded::open(&strongest.0)?,
-        Some(m) => m,
-        None => Loaded::open(input)?,
+        Some(m) if fits(&m.analysis, target) => m,
+        medium => {
+            // Some page would not fit in a part: try the strongest settings,
+            // which come closest.
+            passes += 1;
+            let strongest = TempFile::next_to(output);
+            let size = run_once(gs, input, &strongest.0, &settings_for(MIN_DPI), None, cancel, |page, total| {
+                on_progress(Progress { page, total, pass: 2, passes })
+            })?;
+            if size <= target {
+                return keep_whole(strongest, output, original, size);
+            }
+            match medium {
+                _ if size < original => Loaded::open(&strongest.0)?,
+                Some(m) => m,
+                None => Loaded::open(input)?,
+            }
+        }
     };
 
-    // Pass 3: split.
+    // Last pass: split.
     let parts = split_loaded(source, output, target, cancel, |page, total| {
-        on_progress(Progress { page, total: Some(total), pass: 3, passes: SPLIT_PASSES })
+        on_progress(Progress { page, total: Some(total), pass: passes, passes })
     })?;
     Ok(Outcome::Split { parts, original, target })
+}
+
+fn keep_whole(file: TempFile, output: &Path, original: u64, compressed: u64) -> Result<Outcome, Error> {
+    file.persist(output)?;
+    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed })
 }
 
 /// Splits `source` into parts of at most `limit` bytes, named after `base`:
@@ -364,7 +382,6 @@ fn part_paths(base: &Path, count: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::engine::target::MAX_PASSES;
     use crate::engine::tests::{make_pdf, no_temp_files_left, setup, MIXED_PS};
     use std::process::Command;
 
@@ -474,26 +491,32 @@ pub(crate) mod tests {
     }
 
     /// The size the strongest settings give: targets below it cannot be reached.
-    fn strongest_size(gs: &Path, d: &Path, input: &Path) -> u64 {
+    fn size_at(gs: &Path, d: &Path, input: &Path, settings: &super::super::Settings) -> u64 {
         let tmp = TempFile::next_to(&d.join("x.pdf"));
-        run_once(gs, input, &tmp.0, &settings_for(MIN_DPI), None, &AtomicBool::new(false), |_, _| {}).unwrap()
+        run_once(gs, input, &tmp.0, settings, None, &AtomicBool::new(false), |_, _| {}).unwrap()
     }
 
-    #[test]
-    fn unreachable_target_compresses_then_splits() {
-        let Some((gs, d, input)) = book("or-split") else { return };
-        let target = strongest_size(&gs, &d, &input) / 3;
-        let output = crate::engine::output_path(&input, "_compressed");
+    /// Runs `compress_to_target_or_split`, noting each (pass, passes) reported.
+    fn run_or_split(gs: &Path, input: &Path, output: &Path, target: u64) -> (Outcome, Vec<(u32, u32)>) {
         let mut passes = Vec::new();
-        let outcome = compress_to_target_or_split(&gs, &input, &output, target, &AtomicBool::new(false), |p| {
+        let outcome = compress_to_target_or_split(gs, input, output, target, &AtomicBool::new(false), |p| {
             if passes.last() != Some(&(p.pass, p.passes)) {
                 passes.push((p.pass, p.passes));
             }
         })
         .unwrap();
+        (outcome, passes)
+    }
+
+    #[test]
+    fn unreachable_target_compresses_once_then_splits() {
+        let Some((gs, d, input)) = book("or-split") else { return };
+        let target = size_at(&gs, &d, &input, &SPLIT_LEVEL.settings()) / 3;
+        let output = crate::engine::output_path(&input, "_compressed");
+        let (outcome, passes) = run_or_split(&gs, &input, &output, target);
         let Outcome::Split { parts, original, target: t } = outcome else { panic!("{outcome:?}") };
         assert_eq!((original, t), (fs::metadata(&input).unwrap().len(), target));
-        assert_eq!(passes, vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(passes, vec![(1, 2), (2, 2)], "one compression, then the split");
         assert!(parts.len() >= 3, "{parts:?}");
         assert!(covers_all_pages(&parts, 30), "{parts:?}");
         for (k, part) in parts.iter().enumerate() {
@@ -506,26 +529,44 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reachable_target_is_searched_from_the_first_run() {
+    fn a_file_that_fits_at_the_split_level_is_compressed_once() {
         let Some((gs, d)) = setup("or-split-reach") else { return };
         let input = make_pdf(&gs, &d, "mixed.pdf", MIXED_PS, &[]);
-        let target = 150_000;
+        let medium = size_at(&gs, &d, &input, &SPLIT_LEVEL.settings());
+        let target = medium + medium / 10;
+        assert!(target < fs::metadata(&input).unwrap().len());
         let output = crate::engine::output_path(&input, "_compressed");
-        let mut passes = Vec::new();
-        let outcome = compress_to_target_or_split(&gs, &input, &output, target, &AtomicBool::new(false), |p| {
-            if passes.last() != Some(&(p.pass, p.passes)) {
-                passes.push((p.pass, p.passes));
-            }
+        let (outcome, passes) = run_or_split(&gs, &input, &output, target);
+        let Outcome::Compressed { compressed, .. } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(compressed, medium, "kept at the split level, not squeezed further");
+        assert_eq!(passes, vec![(1, 2)]);
+        assert!(output.is_file());
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn a_page_too_big_at_the_split_level_falls_back_to_the_strongest_settings() {
+        let Some((gs, d)) = setup("or-split-fallback") else { return };
+        let input = make_pdf(&gs, &d, "mixed.pdf", MIXED_PS, &[]);
+        let strongest = size_at(&gs, &d, &input, &settings_for(MIN_DPI));
+        let target = strongest + strongest / 5;
+        let medium = Loaded::open(&{
+            let tmp = TempFile::next_to(&d.join("m.pdf"));
+            run_once(&gs, &input, &tmp.0, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let kept = d.join("medium.pdf");
+            fs::copy(&tmp.0, &kept).unwrap();
+            kept
         })
         .unwrap();
+        assert!(!fits(&medium.analysis, target), "the image page must not fit at the split level");
+        fs::remove_file(d.join("medium.pdf")).unwrap();
+
+        let output = crate::engine::output_path(&input, "_compressed");
+        let (outcome, passes) = run_or_split(&gs, &input, &output, target);
         let Outcome::Compressed { compressed, .. } = outcome else { panic!("{outcome:?}") };
-        assert!(compressed <= target && compressed as f64 >= target as f64 * 0.5, "{compressed}");
-        assert_eq!(passes[0], (1, 3));
-        // The search goes on from pass 1 rather than starting over.
-        for (k, &(pass, of)) in passes.iter().enumerate().skip(1) {
-            assert_eq!((pass, of), (k as u32 + 1, MAX_PASSES), "{passes:?}");
-        }
-        assert!(output.is_file());
+        assert_eq!(compressed, strongest);
+        // The extra run is only known to be needed once pass 1 is done.
+        assert_eq!(passes, vec![(1, 2), (2, 3)]);
         assert!(no_temp_files_left(&d));
     }
 
