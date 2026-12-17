@@ -108,54 +108,92 @@ pub fn compress_to_target(
     output: &Path,
     target: u64,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(Progress),
+    on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
     let original = std::fs::metadata(input)?.len();
     if original <= target {
         return Ok(Outcome::AlreadySmall { original, target });
     }
+    search(gs, input, output, target, original, None, cancel, on_progress)
+}
 
-    // Only two results are worth keeping on disk: the best one under the target
-    // (largest, so highest quality) and the smallest overall (the fallback).
-    let mut best_under: Option<(u64, TempFile)> = None;
-    let mut smallest: Option<(u64, TempFile)> = None;
+/// A run already made for this file: its DPI and size, and the file it wrote.
+pub(crate) struct Done {
+    pub tried: Try,
+    pub file: TempFile,
+}
+
+/// The search behind `compress_to_target`. With `done`, that run counts as
+/// pass 1 and the search goes on from it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search(
+    gs: &Path,
+    input: &Path,
+    output: &Path,
+    target: u64,
+    original: u64,
+    done: Option<Done>,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Outcome, Error> {
+    let mut kept = Kept::default();
     let mut tries = Vec::new();
-    let mut dpi = START_DPI;
+    let mut dpi = Some(START_DPI);
+    let mut pass = 1;
+    if let Some(Done { tried, file }) = done {
+        tries.push(tried);
+        kept.add(tried.size, file, target);
+        dpi = next_dpi(&tries, target);
+        pass = 2;
+    }
 
-    for pass in 1..=MAX_PASSES {
+    while let Some(d) = dpi.filter(|_| pass <= MAX_PASSES) {
         let tmp = TempFile::next_to(output);
-        let size = run_once(gs, input, &tmp.0, &settings_for(dpi), None, cancel, |page, total| {
+        let size = run_once(gs, input, &tmp.0, &settings_for(d), None, cancel, |page, total| {
             on_progress(Progress { page, total, pass, passes: MAX_PASSES })
         })?;
-        tries.push(Try { dpi, size });
+        tries.push(Try { dpi: d, size });
         #[cfg(test)]
-        eprintln!("  pass {pass}: {dpi} dpi -> {size}");
+        eprintln!("  pass {pass}: {d} dpi -> {size}");
+        kept.add(size, tmp, target);
+        dpi = next_dpi(&tries, target);
+        pass += 1;
+    }
+    kept.finish(output, original, target)
+}
 
+/// Only two results are worth keeping on disk: the best one under the target
+/// (largest, so highest quality) and the smallest overall (the fallback).
+#[derive(Default)]
+struct Kept {
+    best_under: Option<(u64, TempFile)>,
+    smallest: Option<(u64, TempFile)>,
+}
+
+impl Kept {
+    fn add(&mut self, size: u64, file: TempFile, target: u64) {
         if size <= target {
-            if best_under.as_ref().is_none_or(|(s, _)| size > *s) {
-                best_under = Some((size, tmp));
+            if self.best_under.as_ref().is_none_or(|(s, _)| size > *s) {
+                self.best_under = Some((size, file));
             }
-        } else if smallest.as_ref().is_none_or(|(s, _)| size < *s) {
-            smallest = Some((size, tmp));
-        }
-
-        match next_dpi(&tries, target) {
-            Some(next) => dpi = next,
-            None => break,
+        } else if self.smallest.as_ref().is_none_or(|(s, _)| size < *s) {
+            self.smallest = Some((size, file));
         }
     }
 
-    let out = output.to_string_lossy().into_owned();
-    if let Some((compressed, file)) = best_under {
+    fn finish(self, output: &Path, original: u64, target: u64) -> Result<Outcome, Error> {
+        let out = output.to_string_lossy().into_owned();
+        if let Some((compressed, file)) = self.best_under {
+            file.persist(output)?;
+            return Ok(Outcome::Compressed { output: out, original, compressed });
+        }
+        let (compressed, file) = self.smallest.expect("at least one run finished");
+        if compressed >= original {
+            return Ok(Outcome::KeptOriginal { original, attempted: compressed });
+        }
         file.persist(output)?;
-        return Ok(Outcome::Compressed { output: out, original, compressed });
+        Ok(Outcome::TargetMissed { output: out, original, compressed, target })
     }
-    let (compressed, file) = smallest.expect("at least one run finished");
-    if compressed >= original {
-        return Ok(Outcome::KeptOriginal { original, attempted: compressed });
-    }
-    file.persist(output)?;
-    Ok(Outcome::TargetMissed { output: out, original, compressed, target })
 }
 
 #[cfg(test)]

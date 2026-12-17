@@ -82,6 +82,11 @@ pub enum Outcome {
     /// The smallest result was written to `output`.
     #[serde(rename_all = "camelCase")]
     TargetMissed { output: String, original: u64, compressed: u64, target: u64 },
+    /// Target-size mode with splitting: even the strongest settings stayed above
+    /// the target, so the file was cut into parts of at most `target` bytes each
+    /// (but for single pages bigger than that, flagged `over`).
+    #[serde(rename_all = "camelCase")]
+    Split { parts: Vec<split::Part>, original: u64, target: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
