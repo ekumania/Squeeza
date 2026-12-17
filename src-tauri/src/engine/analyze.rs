@@ -40,7 +40,11 @@ const SCAN_MIN_PIXELS: i64 = 800 * 1100;
 /// `None` when the file cannot be read this way (broken, encrypted, unusual);
 /// callers then estimate without the page breakdown.
 pub fn analyze(path: &Path) -> Option<Analysis> {
-    let doc = Document::load(path).ok()?;
+    analyze_doc(&Document::load(path).ok()?)
+}
+
+/// Like `analyze`, for a document already loaded. `None` when it is encrypted.
+pub fn analyze_doc(doc: &Document) -> Option<Analysis> {
     if doc.is_encrypted() {
         return None;
     }
@@ -79,7 +83,7 @@ pub fn analyze(path: &Path) -> Option<Analysis> {
             && biggest_image.1 >= SCAN_MIN_PIXELS;
         page_bytes.push(total);
         scanned.push(is_scan);
-        scan_dpi.push(if is_scan { page_inches(&doc, page_id).map(|(w, h)| (biggest_image.1 as f64 / (w * h)).sqrt()) } else { None });
+        scan_dpi.push(if is_scan { page_inches(doc, page_id).map(|(w, h)| (biggest_image.1 as f64 / (w * h)).sqrt()) } else { None });
     }
 
     Some(Analysis {
