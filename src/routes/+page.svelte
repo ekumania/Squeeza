@@ -20,7 +20,7 @@
   type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
   type Job =
     | { state: "idle" }
-    | { state: "queued" }
+    | { state: "queued"; mode: Mode }
     | { state: "running"; page: number; total: number | null; pass: number }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
@@ -45,6 +45,9 @@
   const ESTIMATE_PARALLEL = 2;
   /// Below this saving a file is unticked by default.
   const LITTLE_GAIN = 0.05;
+  /// Files compressed at once. Ghostscript uses one core per file; half the
+  /// cores leaves room for the rest of the machine. Settings will let users change it.
+  const WORKERS = Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
@@ -52,8 +55,10 @@
   let recursive = $state(localStorage.getItem("recursive") === "true");
   let choice = $state<Choice>((localStorage.getItem("choice") as Choice) ?? "medium");
   let targetMb = $state(Number(localStorage.getItem("targetMb")) || 5);
-  let running = $state(false);
-  let stopRequested = false;
+  /// Workers taking files off the queue right now.
+  let workers = 0;
+  /// Files queued since the queue was last empty, for the "X/Y" in the footer.
+  let batch = $state<string[]>([]);
   let gsPath = $state<string | null | undefined>(undefined);
 
   $effect(() => localStorage.setItem("recursive", String(recursive)));
@@ -158,6 +163,18 @@
   }
 
   const selected = $derived(rows.filter((r) => r.selected && r.kind === "pdf"));
+  const busy = (r: Row) => r.job.state === "queued" || r.job.state === "running";
+  /// Something is queued or being compressed.
+  const running = $derived(rows.some(busy));
+  /// Of the files queued since the queue was last empty, and still in the list
+  /// (cancelled ones fall out): how many there are, and how many are finished.
+  const progress = $derived.by(() => {
+    const inBatch = rows.filter((r) => batch.includes(r.path) && r.job.state !== "idle");
+    return {
+      total: inBatch.length,
+      finished: inBatch.filter((r) => r.job.state === "done" || r.job.state === "failed").length,
+    };
+  });
   const todo = $derived(selected.filter((r) => r.job.state === "idle" || r.job.state === "failed"));
   const selectedBytes = $derived(selected.reduce((n, r) => n + r.size, 0));
   const saved = $derived(
@@ -177,35 +194,51 @@
       : 0,
   );
 
-  async function start() {
-    running = true;
-    stopRequested = false;
-    const batch = todo.map((r) => r.path);
-    const runMode = mode; // settings changed mid-run apply to the next batch
-    for (const r of rows) if (batch.includes(r.path)) r.job = { state: "queued" };
-    for (const path of batch) {
-      const row = rows.find((r) => r.path === path);
-      if (!row) continue; // removed from the list meanwhile
-      if (stopRequested) {
-        row.job = { state: "idle" };
-        continue;
-      }
+  /// Queues the ticked files with the current settings. Each file keeps the
+  /// settings it was queued with, so changing them while files run affects
+  /// only files queued afterwards.
+  function start() {
+    const runMode = mode;
+    if (!running) batch = [];
+    for (const r of todo) {
+      r.job = { state: "queued", mode: runMode };
+      if (!batch.includes(r.path)) batch.push(r.path);
+    }
+    while (workers < WORKERS && rows.some((r) => r.job.state === "queued")) {
+      workers++;
+      work().finally(() => {
+        workers--;
+        if (workers === 0) pump(); // files added while compressing still need estimates
+      });
+    }
+  }
+
+  /// Compresses queued files one after another until none is left.
+  async function work() {
+    for (;;) {
+      const row = rows.find((r) => r.job.state === "queued");
+      if (!row || row.job.state !== "queued") return;
+      const { path } = row;
+      const runMode = row.job.mode;
       row.job = { state: "running", page: 0, total: null, pass: 1 };
+      let job: Job;
       try {
-        const outcome = await invoke<Outcome>("compress_file", { path, mode: runMode });
-        row.job = { state: "done", outcome };
+        job = { state: "done", outcome: await invoke<Outcome>("compress_file", { path, mode: runMode }) };
       } catch (e) {
         const error = e as EngineError;
-        row.job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
+        job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
       }
+      // Look the row up again: it may have been removed (and added back) meanwhile.
+      const now = rows.find((r) => r.path === path);
+      if (now?.job.state === "running") now.job = job;
     }
-    running = false;
-    pump(); // files added while compressing still need estimates
   }
 
   function cancelAll() {
-    stopRequested = true;
-    for (const r of rows) if (r.job.state === "running") invoke("cancel_compress", { path: r.path });
+    for (const r of rows) {
+      if (r.job.state === "queued") r.job = { state: "idle" };
+      else if (r.job.state === "running") invoke("cancel_compress", { path: r.path });
+    }
   }
 
   function percent(before: number, after: number): string {
@@ -319,7 +352,7 @@
             type="checkbox"
             bind:checked={row.selected}
             onchange={() => (row.touched = true)}
-            disabled={row.kind !== "pdf" || running}
+            disabled={row.kind !== "pdf" || busy(row)}
             aria-label={`เลือก ${row.name}`}
           />
           <span class="name" title={row.path}>{row.name}</span>
@@ -365,7 +398,7 @@
           {/if}
           <button
             class="icon small"
-            aria-label={row.job.state === "running" ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
+            aria-label={busy(row) ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
             onclick={() => remove(row)}>✕</button
           >
         </li>
@@ -374,12 +407,19 @@
 
     <footer>
       <span class="summary">
-        {selected.length} ไฟล์ · {formatSize(selectedBytes)}{#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
+        {#if running}
+          กำลังบีบ {progress.finished}/{progress.total} ไฟล์
+        {:else}
+          {selected.length} ไฟล์ · {formatSize(selectedBytes)}
+        {/if}
+        {#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0 && !running}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
       </span>
       {#if running}
         <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
       {:else}
         <button class="ghost" onclick={clearAll}>ล้างรายการ</button>
+      {/if}
+      {#if !running || todo.length > 0}
         <div class="mode">
           <select bind:value={choice} aria-label="ระดับการบีบอัด">
             <option value="low">บีบน้อย (คุณภาพสูง)</option>
@@ -395,7 +435,7 @@
           {/if}
         </div>
         <button class="primary" disabled={todo.length === 0 || !gsPath || (choice === "target" && !targetValid)} onclick={start}>
-          เริ่มบีบอัด ({todo.length} ไฟล์)
+          {running ? "เพิ่มเข้าคิว" : "เริ่มบีบอัด"} ({todo.length} ไฟล์)
         </button>
       {/if}
     </footer>
