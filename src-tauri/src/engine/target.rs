@@ -108,45 +108,17 @@ pub fn compress_to_target(
     output: &Path,
     target: u64,
     cancel: &AtomicBool,
-    on_progress: impl FnMut(Progress),
+    mut on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
     let original = std::fs::metadata(input)?.len();
     if original <= target {
         return Ok(Outcome::AlreadySmall { original, target });
     }
-    search(gs, input, output, target, original, None, cancel, on_progress)
-}
 
-/// A run already made for this file: its DPI and size, and the file it wrote.
-pub(crate) struct Done {
-    pub tried: Try,
-    pub file: TempFile,
-}
-
-/// The search behind `compress_to_target`. With `done`, that run counts as
-/// pass 1 and the search goes on from it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn search(
-    gs: &Path,
-    input: &Path,
-    output: &Path,
-    target: u64,
-    original: u64,
-    done: Option<Done>,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(Progress),
-) -> Result<Outcome, Error> {
     let mut kept = Kept::default();
     let mut tries = Vec::new();
     let mut dpi = Some(START_DPI);
     let mut pass = 1;
-    if let Some(Done { tried, file }) = done {
-        tries.push(tried);
-        kept.add(tried.size, file, target);
-        dpi = next_dpi(&tries, target);
-        pass = 2;
-    }
-
     while let Some(d) = dpi.filter(|_| pass <= MAX_PASSES) {
         let tmp = TempFile::next_to(output);
         let size = run_once(gs, input, &tmp.0, &settings_for(d), None, cancel, |page, total| {

@@ -31,6 +31,22 @@ npm run tauri build   # build an installer
 
 Run the Rust tests with `cargo test` inside `src-tauri/`.
 
+### Windows builds with Ghostscript inside
+
+A Windows build can carry its own Ghostscript, so it needs no separate install.
+Squeeza looks for it in a `gs` folder next to `Squeeza.exe` first. To build one
+(needs Python 3 and 7-Zip's `7z`):
+
+```sh
+python3 scripts/fetch-ghostscript-windows.py x64    # or x86 for 32-bit Windows
+npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
+```
+
+The script downloads Ghostscript from Artifex's GitHub releases, checks it, and
+puts it in `src-tauri/binaries/gs-x64/` (not committed) with the Visual C++
+runtime DLLs it needs and its license. The installer copies that folder to
+`gs\`; for a portable copy, put the folder next to `Squeeza.exe` as `gs`.
+
 ## License
 
 Squeeza is licensed under the [GNU Affero General Public License v3.0](LICENSE).

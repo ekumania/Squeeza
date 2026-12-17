@@ -33,7 +33,7 @@
     pages: number | null;
     scannedPages: number | null;
     jbig2: boolean;
-    /// Set when estimated in target mode with splitting (see `partCount`).
+    /// Set when estimated in target mode with splitting (see `splitPlan`).
     splitEstimated: number | null;
     splitOverhead: number | null;
     splitBiggestPage: number | null;
@@ -89,15 +89,21 @@
   /// About how many parts a file is cut into at `target` bytes a part, as the
   /// engine does it (`estimate::parts` in Rust): the Medium version is split
   /// unless its biggest page cannot fit in a part, then the 36 dpi version.
-  function partCount(v: Estimate, target: number): number | null {
+  /// What target mode with splitting will do with this file, as the engine does
+  /// it: compress once at Medium, and split that if it is still too big. Only
+  /// if some page would not fit in a part at Medium, the strongest settings
+  /// instead. `parts` is 1 when the file fits whole.
+  function splitPlan(v: Estimate, target: number): { parts: number; size: number; medium: boolean } | null {
     if (v.splitEstimated === null || v.splitOverhead === null) return null;
     const overhead = v.splitOverhead;
-    const fits = v.splitBiggestPage !== null && v.splitBiggestPage + overhead <= target * 0.97;
-    const size = fits ? v.splitEstimated : v.estimated;
+    if (v.splitEstimated <= target) return { parts: 1, size: v.splitEstimated, medium: true };
+    const medium = v.splitBiggestPage !== null && v.splitBiggestPage + overhead <= target * 0.97;
+    const size = medium ? v.splitEstimated : v.estimated;
+    if (size <= target) return { parts: 1, size, medium };
     const perPart = Math.floor(target * 0.95) - overhead;
     if (perPart <= 0) return null;
-    const count = Math.max(1, Math.ceil(Math.max(0, size - overhead) / perPart));
-    return v.pages ? Math.min(count, v.pages) : count;
+    const count = Math.max(2, Math.ceil(Math.max(0, size - overhead) / perPart));
+    return { parts: v.pages ? Math.min(count, v.pages) : count, size, medium };
   }
 
   let estimating = 0;
@@ -176,12 +182,18 @@
     const about = v.exact ? "" : "~";
     if (mode.kind === "target") {
       if (v.original <= mode.bytes) return { text: "เล็กพออยู่แล้ว", tone: "muted", title };
-      if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
-      const parts = mode.split ? partCount(v, mode.bytes) : null;
-      if (parts !== null) {
-        const why = `บีบแรงสุดได้ ~${formatSize(v.estimated)} จึงแบ่งเป็นไฟล์ละไม่เกิน ${formatSize(mode.bytes)}`;
-        return { text: `แบ่ง ~${parts} ไฟล์ ✂`, title: [why, title].filter(Boolean).join("\n") };
+      const plan = mode.split ? splitPlan(v, mode.bytes) : null;
+      if (plan !== null) {
+        const how = plan.medium
+          ? `บีบกลางรอบเดียวได้ ~${formatSize(plan.size)}`
+          : `มีหน้าที่บีบกลางแล้วยังใหญ่เกินไฟล์ละ ${formatSize(mode.bytes)} จึงบีบแรงสุด ได้ ~${formatSize(plan.size)}`;
+        if (plan.parts === 1) {
+          return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title: [how, title].filter(Boolean).join("\n") };
+        }
+        const why = `${how} จึงแบ่งเป็นไฟล์ละไม่เกิน ${formatSize(mode.bytes)}`;
+        return { text: `แบ่ง ~${plan.parts} ไฟล์ ✂`, title: [why, title].filter(Boolean).join("\n") };
       }
+      if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
       return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
     }
     if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
@@ -411,7 +423,7 @@
           {:else if row.job.state === "queued"}
             <span class="status">รอคิว</span>
           {:else if row.job.state === "running"}
-            {@const splitting = row.job.mode.kind === "target" && row.job.mode.split && row.job.passes === 3 && row.job.pass === 3}
+            {@const splitting = row.job.mode.kind === "target" && row.job.mode.split && row.job.pass > 1 && row.job.pass === row.job.passes}
             <span class="status">
               {#if splitting}กำลังแบ่ง…{:else if row.job.pass > 1}รอบ {row.job.pass}{/if}
               <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
