@@ -76,7 +76,8 @@ pub fn qfactor(quality: u8) -> f32 {
 
 /// Arguments for one run from `input` to `output`, both paths Ghostscript can open
 /// (see `paths`).
-pub fn args(s: &Settings, input: &Path, output: &Path) -> Vec<String> {
+/// `page_list` ("1,5,9") limits the run to those pages; `None` means all of them.
+pub fn args(s: &Settings, input: &Path, output: &Path, page_list: Option<&str>) -> Vec<String> {
     let q = qfactor(s.jpeg_quality);
     let dict = |samples: &str| format!("<< /QFactor {q:.2} /Blend 1 /HSamples {samples} /VSamples {samples} >>");
     let color = dict("[2 1 1 2]");
@@ -117,6 +118,9 @@ pub fn args(s: &Settings, input: &Path, output: &Path) -> Vec<String> {
     for kind in ["Color", "Gray", "Mono"] {
         a.push(format!("-d{kind}ImageDownsampleThreshold={:.2}", s.downsample_threshold));
     }
+    if let Some(list) = page_list {
+        a.push(format!("-sPageList={list}"));
+    }
     a.push(format!("-sOutputFile={}", super::paths::escape_output(output)));
     a.push("-c".into());
     a.push(format!(
@@ -140,13 +144,15 @@ pub enum Line {
 pub fn parse_line(line: &str) -> Line {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix("Processing pages ") {
-        let nums: Vec<u32> = rest
-            .trim_end_matches('.')
-            .split(" through ")
-            .filter_map(|n| n.trim().parse().ok())
-            .collect();
+        let rest = rest.trim_end_matches('.');
+        // "1 through 12" for a whole file, "2,5,9" with -sPageList.
+        let nums: Vec<u32> = rest.split(" through ").filter_map(|n| n.trim().parse().ok()).collect();
         if let [first, last] = nums[..] {
             return Line::Total(last.saturating_sub(first) + 1);
+        }
+        let listed: Option<Vec<u32>> = rest.split(',').map(|n| n.trim().parse().ok()).collect();
+        if let Some(listed) = listed.filter(|l| !l.is_empty()) {
+            return Line::Total(listed.len() as u32);
         }
     } else if let Some(n) = line.strip_prefix("Page ").and_then(|n| n.parse().ok()) {
         return Line::Page(n);
@@ -177,6 +183,8 @@ mod tests {
     fn reads_progress_lines() {
         assert_eq!(parse_line("Processing pages 1 through 12."), Line::Total(12));
         assert_eq!(parse_line("Processing pages 3 through 4."), Line::Total(2));
+        assert_eq!(parse_line("Processing pages 2,5."), Line::Total(2));
+        assert_eq!(parse_line("Processing pages 7."), Line::Total(1));
         assert_eq!(parse_line("Page 7\r"), Line::Page(7));
         assert_eq!(parse_line("GPL Ghostscript 10.08.1"), Line::Other);
     }

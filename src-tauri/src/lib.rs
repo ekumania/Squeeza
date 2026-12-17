@@ -13,6 +13,28 @@ use tauri::{AppHandle, Emitter, State};
 #[derive(Default)]
 struct Jobs(Mutex<HashMap<String, Arc<AtomicBool>>>);
 
+impl Jobs {
+    fn start(&self, key: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.0.lock().unwrap().insert(key.to_owned(), flag.clone());
+        flag
+    }
+
+    /// Forgets lag, unless a newer job for the same key has replaced it.
+    fn finish(&self, key: &str, flag: &Arc<AtomicBool>) {
+        let mut map = self.0.lock().unwrap();
+        if map.get(key).is_some_and(|f| Arc::ptr_eq(f, flag)) {
+            map.remove(key);
+        }
+    }
+
+    fn cancel(&self, key: &str) {
+        if let Some(flag) = self.0.lock().unwrap().get(key) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// How hard to compress, as chosen in the UI.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -53,8 +75,8 @@ async fn compress_file(
     mode: Mode,
 ) -> Result<Outcome, Error> {
     let gs = engine::ghostscript::locate().ok_or(Error::GhostscriptNotFound)?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    jobs.0.lock().unwrap().insert(path.clone(), cancel.clone());
+    let cancel = jobs.start(&path);
+    let flag = cancel.clone();
 
     let input = PathBuf::from(&path);
     let output = engine::output_path(&input, "_compressed");
@@ -73,15 +95,46 @@ async fn compress_file(
     .await
     .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
 
-    jobs.0.lock().unwrap().remove(&path);
+    jobs.finish(&path, &flag);
     result
 }
 
 #[tauri::command]
 fn cancel_compress(jobs: State<'_, Jobs>, path: String) {
-    if let Some(flag) = jobs.0.lock().unwrap().get(&path) {
-        flag.store(true, Ordering::Relaxed);
-    }
+    jobs.cancel(&path);
+}
+
+/// Estimates are tracked apart from compressions of the same file.
+fn estimate_key(path: &str) -> String {
+    format!("estimate:{path}")
+}
+
+/// The expected size after compressing with `mode`, without touching the file.
+/// For a target size, the estimate is the smallest the file can get (the
+/// strongest settings), which tells whether the target is reachable.
+#[tauri::command]
+async fn estimate_file(jobs: State<'_, Jobs>, path: String, mode: Mode) -> Result<engine::estimate::Estimate, Error> {
+    let gs = engine::ghostscript::locate().ok_or(Error::GhostscriptNotFound)?;
+    let key = estimate_key(&path);
+    let cancel = jobs.start(&key);
+    let flag = cancel.clone();
+
+    let input = PathBuf::from(&path);
+    let settings = match mode {
+        Mode::Level { level } => level.settings(),
+        Mode::Target { .. } => engine::target::settings_for(engine::target::MIN_DPI),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || engine::estimate::estimate(&gs, &input, &settings, &cancel))
+        .await
+        .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
+
+    jobs.finish(&key, &flag);
+    result
+}
+
+#[tauri::command]
+fn cancel_estimate(jobs: State<'_, Jobs>, path: String) {
+    jobs.cancel(&estimate_key(&path));
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -94,7 +147,9 @@ pub fn run() {
             collect_files,
             ghostscript_path,
             compress_file,
-            cancel_compress
+            cancel_compress,
+            estimate_file,
+            cancel_estimate
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

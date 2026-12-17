@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { listen } from "@tauri-apps/api/event";
@@ -24,9 +24,27 @@
     | { state: "running"; page: number; total: number | null; pass: number }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
-  type Row = FileEntry & { selected: boolean; job: Job };
+  type Estimate = {
+    original: number;
+    estimated: number;
+    exact: boolean;
+    pages: number | null;
+    scannedPages: number | null;
+    jbig2: boolean;
+  };
+  /// `key` names the settings the estimate is for (see `estKey`).
+  type Est =
+    | { state: "pending"; key: string }
+    | { state: "done"; key: string; value: Estimate }
+    | { state: "failed"; key: string; error: EngineError };
+  /// `touched`: the user ticked or unticked the file, so estimates no longer change that.
+  type Row = FileEntry & { selected: boolean; touched: boolean; job: Job; est: Est | null };
 
   const MB = 1024 * 1024;
+  /// Estimates running at once; each is a Ghostscript process.
+  const ESTIMATE_PARALLEL = 2;
+  /// Below this saving a file is unticked by default.
+  const LITTLE_GAIN = 0.05;
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
@@ -47,6 +65,93 @@
     choice === "target" ? { kind: "target", bytes: Math.round(targetMb * MB) } : { kind: "level", level: choice },
   );
 
+  /// Estimates depend on the preset; in target mode on the strongest settings only,
+  /// so changing the target size does not start new estimates.
+  const estKey = $derived(mode.kind === "target" ? "target" : mode.level);
+
+  let estimating = 0;
+
+  /// Starts estimates for files that lack one for the current settings, a few at a time.
+  /// Waits while files are being compressed, so the two do not compete for the CPU.
+  function pump() {
+    if (running) return;
+    while (estimating < ESTIMATE_PARALLEL) {
+      const key = estKey;
+      const row = rows.find((r) => r.kind === "pdf" && r.job.state === "idle" && r.est?.key !== key);
+      if (!row) return;
+      const path = row.path;
+      row.est = { state: "pending", key };
+      estimating++;
+      invoke<Estimate>("estimate_file", { path, mode })
+        .then((value) => settle(path, key, { state: "done", key, value }))
+        .catch((e: EngineError) => settle(path, key, e.kind === "cancelled" ? null : { state: "failed", key, error: e }))
+        .finally(() => {
+          estimating--;
+          pump();
+        });
+    }
+  }
+
+  /// Stores an estimate unless the row has moved on to newer settings meanwhile.
+  function settle(path: string, key: string, est: Est | null) {
+    const row = rows.find((r) => r.path === path);
+    if (!row || row.est?.key !== key) return;
+    row.est = est;
+    autoSelect(row);
+  }
+
+  /// Unticks files that would gain little (or cannot be read), unless the user decided.
+  function autoSelect(row: Row) {
+    if (row.touched || row.kind !== "pdf" || !row.est || row.est.state === "pending") return;
+    if (row.est.state === "failed") {
+      row.selected = false;
+      return;
+    }
+    const v = row.est.value;
+    row.selected =
+      mode.kind === "target" ? v.original > mode.bytes : v.estimated < v.original * (1 - LITTLE_GAIN);
+  }
+
+  // New settings: drop estimates in flight for the old ones and start over.
+  $effect(() => {
+    const key = estKey;
+    untrack(() => {
+      for (const r of rows) {
+        if (r.est?.state === "pending" && r.est.key !== key) invoke("cancel_estimate", { path: r.path });
+      }
+      pump();
+    });
+  });
+
+  // A new target size changes which files are already small enough.
+  $effect(() => {
+    void targetMb;
+    untrack(() => rows.forEach(autoSelect));
+  });
+
+  type Cell = { text: string; tone?: "ok" | "warn" | "muted"; title?: string };
+
+  function estimateCell(row: Row): Cell {
+    const est = row.est;
+    if (!est || est.state === "pending" || est.key !== estKey) return { text: "กำลังประเมิน…", tone: "muted" };
+    if (est.state === "failed") return { text: errorLabel[est.error.kind], tone: "warn", title: est.error.detail };
+    const v = est.value;
+    const notes = [
+      v.pages !== null ? `${v.pages} หน้า` + (v.scannedPages ? ` · สแกน ${v.scannedPages} หน้า` : "") : null,
+      v.jbig2 ? "ภาพขาวดำในไฟล์บีบแบบ JBIG2 มาแล้ว อาจลดได้น้อย" : null,
+      v.exact ? null : "ประมาณจากการบีบตัวอย่างบางหน้า",
+    ].filter(Boolean);
+    const title = notes.join("\n");
+    const about = v.exact ? "" : "~";
+    if (mode.kind === "target") {
+      if (v.original <= mode.bytes) return { text: "เล็กพออยู่แล้ว", tone: "muted", title };
+      if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
+      return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
+    }
+    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
+    return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}`, title };
+  }
+
   /// The file Squeeza wrote for this outcome, if any.
   function written(o: Outcome): { output: string; original: number; compressed: number } | null {
     return o.kind === "compressed" || o.kind === "targetMissed" ? o : null;
@@ -60,6 +165,16 @@
       const w = r.job.state === "done" ? written(r.job.outcome) : null;
       return w ? n + w.original - w.compressed : n;
     }, 0),
+  );
+
+  /// Expected saving over ticked files that are estimated and still to do (preset mode).
+  const expectedSaving = $derived(
+    mode.kind === "level"
+      ? todo.reduce((n, r) => {
+          if (r.est?.state !== "done" || r.est.key !== estKey) return n;
+          return n + Math.max(0, r.est.value.original - r.est.value.estimated);
+        }, 0)
+      : 0,
   );
 
   async function start() {
@@ -85,6 +200,7 @@
       }
     }
     running = false;
+    pump(); // files added while compressing still need estimates
   }
 
   function cancelAll() {
@@ -110,8 +226,9 @@
     const known = new Set(rows.map((r) => r.path));
     const fresh = found
       .filter((f) => !known.has(f.path))
-      .map((f): Row => ({ ...f, selected: f.kind === "pdf", job: { state: "idle" } }));
+      .map((f): Row => ({ ...f, selected: f.kind === "pdf", touched: false, job: { state: "idle" }, est: null }));
     rows = [...rows, ...fresh];
+    pump();
   }
 
   async function pickFiles() {
@@ -122,8 +239,14 @@
     if (picked) await addPaths(Array.isArray(picked) ? picked : [picked]);
   }
 
+  function clearAll() {
+    for (const r of rows) if (r.est?.state === "pending") invoke("cancel_estimate", { path: r.path });
+    rows = [];
+  }
+
   function remove(row: Row) {
     if (row.job.state === "running") invoke("cancel_compress", { path: row.path });
+    if (row.est?.state === "pending") invoke("cancel_estimate", { path: row.path });
     rows = rows.filter((r) => r.path !== row.path);
   }
 
@@ -195,6 +318,7 @@
           <input
             type="checkbox"
             bind:checked={row.selected}
+            onchange={() => (row.touched = true)}
             disabled={row.kind !== "pdf" || running}
             aria-label={`เลือก ${row.name}`}
           />
@@ -236,7 +360,8 @@
           {:else if row.job.state === "failed"}
             <span class="status warn" title={row.job.error.detail ?? ""}>{errorLabel[row.job.error.kind]}</span>
           {:else}
-            <span class="status">{kindLabel[row.kind]}</span>
+            {@const cell = estimateCell(row)}
+            <span class="status {cell.tone ?? ''}" title={cell.title}>{cell.text}</span>
           {/if}
           <button
             class="icon small"
@@ -249,12 +374,12 @@
 
     <footer>
       <span class="summary">
-        {selected.length} ไฟล์ · {formatSize(selectedBytes)}{#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{/if}
+        {selected.length} ไฟล์ · {formatSize(selectedBytes)}{#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
       </span>
       {#if running}
         <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
       {:else}
-        <button class="ghost" onclick={() => (rows = [])}>ล้างรายการ</button>
+        <button class="ghost" onclick={clearAll}>ล้างรายการ</button>
         <div class="mode">
           <select bind:value={choice} aria-label="ระดับการบีบอัด">
             <option value="low">บีบน้อย (คุณภาพสูง)</option>
@@ -433,6 +558,10 @@
   }
   .status.warn {
     color: var(--warn);
+  }
+  .status.muted {
+    color: var(--muted);
+    opacity: 0.8;
   }
   .status.ok {
     color: var(--ok);

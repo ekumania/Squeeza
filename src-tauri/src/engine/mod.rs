@@ -1,5 +1,7 @@
 //! Compressing one PDF with Ghostscript.
 
+pub mod analyze;
+pub mod estimate;
 pub mod ghostscript;
 mod paths;
 pub mod target;
@@ -136,7 +138,7 @@ pub fn compress(
 ) -> Result<Outcome, Error> {
     let original = fs::metadata(input)?.len();
     let tmp = TempFile::next_to(output);
-    let compressed = run_once(gs, input, &tmp.0, settings, cancel, |page, total| {
+    let compressed = run_once(gs, input, &tmp.0, settings, None, cancel, |page, total| {
         on_progress(Progress { page, total, pass: 1, passes: 1 })
     })?;
     if compressed >= original {
@@ -153,13 +155,14 @@ pub(crate) fn run_once(
     input: &Path,
     out: &Path,
     settings: &Settings,
+    page_list: Option<&str>,
     cancel: &AtomicBool,
     mut on_page: impl FnMut(u32, Option<u32>),
 ) -> Result<u64, Error> {
     let gs_in = paths::input(input)?;
     let gs_out = paths::output(out)?;
     let mut cmd = Command::new(gs);
-    cmd.args(ghostscript::args(settings, &gs_in.path, &gs_out.path))
+    cmd.args(ghostscript::args(settings, &gs_in.path, &gs_out.path, page_list))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

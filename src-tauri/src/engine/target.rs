@@ -124,7 +124,7 @@ pub fn compress_to_target(
 
     for pass in 1..=MAX_PASSES {
         let tmp = TempFile::next_to(output);
-        let size = run_once(gs, input, &tmp.0, &settings_for(dpi), cancel, |page, total| {
+        let size = run_once(gs, input, &tmp.0, &settings_for(dpi), None, cancel, |page, total| {
             on_progress(Progress { page, total, pass, passes: MAX_PASSES })
         })?;
         tries.push(Try { dpi, size });
