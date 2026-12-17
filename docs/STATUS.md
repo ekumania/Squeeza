@@ -181,10 +181,7 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 
 ### เก็บกวาดเล็กๆ
 
-- [ ] **README ล้าสมัย**:
-  - บรรทัด "Status" ยังเขียนว่า compression is not wired up yet
-  - "Planned features" ควรแยกข้อที่ทำแล้วออก
-  - ควรเพิ่มวิธีดาวน์โหลดและติดตั้งสำหรับผู้ใช้ทั่วไป
+- [x] **README ล้าสมัย**: แก้แล้ว (สถานะ, รายการความสามารถ และวิธีติดตั้งบน Windows)
 - [ ] **คอมเมนต์ค้างใน `src/routes/+page.svelte`**:
   - เหนือ `splitPlan` ยังมีคอมเมนต์ของ `partCount` เดิม ("About how many parts…")
   - คอมเมนต์ของ `estKey` ยังเขียนว่าประเมินเฉพาะแบบบีบแรงสุด
