@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 /// Where to look for Ghostscript, in order:
 /// 1. `SQUEEZA_GS` environment variable (handy for tests and odd installs)
-/// 2. next to the Squeeza executable (the bundled sidecar)
+/// 2. the copy shipped with Squeeza: `gs\gswin64c.exe` (or `gswin32c.exe` in
+///    the 32-bit build) next to the Squeeza executable, or `gs.exe` beside it.
+///    The installer and the portable zip both put it there.
 /// 3. the standard install folders (`C:\Program Files\gs\gs*\bin`, Homebrew)
 /// 4. `PATH`
 pub fn locate() -> Option<PathBuf> {
@@ -13,34 +15,47 @@ pub fn locate() -> Option<PathBuf> {
         && p.is_file() {
             return Some(p);
         }
-    let exe_name = if cfg!(windows) { "gs.exe" } else { "gs" };
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        let p = dir.join(exe_name);
-        if p.is_file() {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
+        && let Some(p) = bundled(&dir) {
             return Some(p);
         }
-    }
     if let Some(p) = standard_install() {
         return Some(p);
     }
-    let names: &[&str] = if cfg!(windows) { &["gswin64c.exe", "gs.exe"] } else { &["gs"] };
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .flat_map(|d| CONSOLE_NAMES.iter().map(move |n| d.join(n)))
         .find(|p| p.is_file())
+}
+
+/// Ghostscript's console program names, the build matching Squeeza's own first.
+#[cfg(all(windows, target_pointer_width = "64"))]
+const CONSOLE_NAMES: &[&str] = &["gswin64c.exe", "gswin32c.exe", "gs.exe"];
+#[cfg(all(windows, not(target_pointer_width = "64")))]
+const CONSOLE_NAMES: &[&str] = &["gswin32c.exe", "gs.exe"];
+#[cfg(not(windows))]
+const CONSOLE_NAMES: &[&str] = &["gs"];
+
+/// The Ghostscript shipped beside the Squeeza executable in `exe_dir`.
+fn bundled(exe_dir: &Path) -> Option<PathBuf> {
+    let in_folder = CONSOLE_NAMES.iter().map(|n| exe_dir.join("gs").join(n));
+    let beside = CONSOLE_NAMES.last().map(|n| exe_dir.join(n));
+    in_folder.chain(beside).find(|p| p.is_file())
 }
 
 #[cfg(windows)]
 fn standard_install() -> Option<PathBuf> {
     let mut found = Vec::new();
-    for root in [std::env::var_os("ProgramFiles"), std::env::var_os("ProgramW6432")]
+    // A 32-bit Squeeza sees the 32-bit folder as ProgramFiles; ProgramW6432 is
+    // the 64-bit one on 64-bit Windows.
+    for root in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
-        .flatten()
+        .filter_map(std::env::var_os)
     {
         let Ok(read) = std::fs::read_dir(Path::new(&root).join("gs")) else { continue };
         for entry in read.flatten() {
-            let exe = entry.path().join("bin").join("gswin64c.exe");
-            if exe.is_file() {
+            let bin = entry.path().join("bin");
+            if let Some(exe) = CONSOLE_NAMES.iter().map(|n| bin.join(n)).find(|p| p.is_file()) {
                 found.push((version_key(&entry.file_name().to_string_lossy()), exe));
             }
         }
@@ -163,6 +178,24 @@ pub fn parse_line(line: &str) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_bundled_copy_in_its_folder_first() {
+        let dir = std::env::temp_dir().join(format!("squeeza-gs-bundled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gs")).unwrap();
+        assert_eq!(bundled(&dir), None);
+        // Elsewhere the program is called gs, like the folder.
+        if cfg!(windows) {
+            let beside = dir.join(CONSOLE_NAMES.last().unwrap());
+            std::fs::write(&beside, b"").unwrap();
+            assert_eq!(bundled(&dir), Some(beside));
+        }
+        let in_folder = dir.join("gs").join(CONSOLE_NAMES[0]);
+        std::fs::write(&in_folder, b"").unwrap();
+        assert_eq!(bundled(&dir), Some(in_folder));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn versions_sort_numerically() {
