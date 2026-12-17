@@ -2,21 +2,84 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
+  import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
   type FileKind = "pdf" | "notPdf" | "unreadable";
   type FileEntry = { path: string; name: string; size: number; kind: FileKind };
-  type Row = FileEntry & { selected: boolean };
+  type Level = "low" | "medium" | "high";
+  type Outcome =
+    | { kind: "compressed"; output: string; original: number; compressed: number }
+    | { kind: "keptOriginal"; original: number; attempted: number };
+  type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
+  type Job =
+    | { state: "idle" }
+    | { state: "queued" }
+    | { state: "running"; page: number; total: number | null }
+    | { state: "done"; outcome: Outcome }
+    | { state: "failed"; error: EngineError };
+  type Row = FileEntry & { selected: boolean; job: Job };
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
   let showSettings = $state(false);
   let recursive = $state(localStorage.getItem("recursive") === "true");
+  let level = $state<Level>((localStorage.getItem("level") as Level) ?? "medium");
+  let running = $state(false);
+  let stopRequested = false;
+  let gsPath = $state<string | null | undefined>(undefined);
 
   $effect(() => localStorage.setItem("recursive", String(recursive)));
+  $effect(() => localStorage.setItem("level", level));
 
   const selected = $derived(rows.filter((r) => r.selected && r.kind === "pdf"));
+  const todo = $derived(selected.filter((r) => r.job.state === "idle" || r.job.state === "failed"));
   const selectedBytes = $derived(selected.reduce((n, r) => n + r.size, 0));
+  const saved = $derived(
+    rows.reduce((n, r) => (r.job.state === "done" && r.job.outcome.kind === "compressed" ? n + r.job.outcome.original - r.job.outcome.compressed : n), 0),
+  );
+
+  async function start() {
+    running = true;
+    stopRequested = false;
+    const batch = todo.map((r) => r.path);
+    for (const r of rows) if (batch.includes(r.path)) r.job = { state: "queued" };
+    for (const path of batch) {
+      const row = rows.find((r) => r.path === path);
+      if (!row) continue; // removed from the list meanwhile
+      if (stopRequested) {
+        row.job = { state: "idle" };
+        continue;
+      }
+      row.job = { state: "running", page: 0, total: null };
+      try {
+        const outcome = await invoke<Outcome>("compress_file", { path, level });
+        row.job = { state: "done", outcome };
+      } catch (e) {
+        const error = e as EngineError;
+        row.job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
+      }
+    }
+    running = false;
+  }
+
+  function cancelAll() {
+    stopRequested = true;
+    for (const r of rows) if (r.job.state === "running") invoke("cancel_compress", { path: r.path });
+  }
+
+  function percent(before: number, after: number): string {
+    return `-${Math.round((1 - after / before) * 100)}%`;
+  }
+
+  const errorLabel: Record<EngineError["kind"], string> = {
+    ghostscriptNotFound: "ไม่พบ Ghostscript",
+    passwordProtected: "ไฟล์ติดรหัสผ่าน",
+    cancelled: "ยกเลิกแล้ว",
+    ghostscript: "บีบไม่สำเร็จ",
+    io: "อ่าน/เขียนไฟล์ไม่ได้",
+  };
 
   async function addPaths(paths: string[]) {
     if (paths.length === 0) return;
@@ -24,7 +87,7 @@
     const known = new Set(rows.map((r) => r.path));
     const fresh = found
       .filter((f) => !known.has(f.path))
-      .map((f) => ({ ...f, selected: f.kind === "pdf" }));
+      .map((f): Row => ({ ...f, selected: f.kind === "pdf", job: { state: "idle" } }));
     rows = [...rows, ...fresh];
   }
 
@@ -36,8 +99,9 @@
     if (picked) await addPaths(Array.isArray(picked) ? picked : [picked]);
   }
 
-  function remove(path: string) {
-    rows = rows.filter((r) => r.path !== path);
+  function remove(row: Row) {
+    if (row.job.state === "running") invoke("cancel_compress", { path: row.path });
+    rows = rows.filter((r) => r.path !== row.path);
   }
 
   function formatSize(bytes: number): string {
@@ -53,6 +117,11 @@
   };
 
   onMount(() => {
+    invoke<string | null>("ghostscript_path").then((p) => (gsPath = p));
+    const unlistenProgress = listen<{ path: string; page: number; total: number | null }>("compress-progress", (e) => {
+      const row = rows.find((r) => r.path === e.payload.path);
+      if (row && row.job.state === "running") row.job = { state: "running", page: e.payload.page, total: e.payload.total };
+    });
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       const p = event.payload;
       if (p.type === "enter" || p.type === "over") hovering = true;
@@ -64,6 +133,7 @@
     });
     return () => {
       unlisten.then((f) => f());
+      unlistenProgress.then((f) => f());
     };
   });
 </script>
@@ -78,6 +148,10 @@
       </svg>
     </button>
   </header>
+
+  {#if gsPath === null}
+    <p class="banner">ไม่พบ Ghostscript จึงยังบีบอัดไม่ได้ ติดตั้งจาก ghostscript.com แล้วเปิดแอปใหม่</p>
+  {/if}
 
   <button class="drop" class:hovering class:compact={rows.length > 0} onclick={pickFiles}>
     <svg viewBox="0 0 24 24" width={rows.length ? 22 : 40} height={rows.length ? 22 : 40} fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -95,21 +169,62 @@
           <input
             type="checkbox"
             bind:checked={row.selected}
-            disabled={row.kind !== "pdf"}
+            disabled={row.kind !== "pdf" || running}
             aria-label={`เลือก ${row.name}`}
           />
           <span class="name" title={row.path}>{row.name}</span>
-          <span class="size">{formatSize(row.size)}</span>
-          <span class="status" class:warn={row.kind !== "pdf"}>{kindLabel[row.kind]}</span>
-          <button class="icon small" aria-label={`เอา ${row.name} ออก`} onclick={() => remove(row.path)}>✕</button>
+          <span class="size">
+            {#if row.job.state === "done" && row.job.outcome.kind === "compressed"}
+              {formatSize(row.job.outcome.original)} → {formatSize(row.job.outcome.compressed)}
+            {:else}
+              {formatSize(row.size)}
+            {/if}
+          </span>
+          {#if row.kind !== "pdf"}
+            <span class="status warn">{kindLabel[row.kind]}</span>
+          {:else if row.job.state === "queued"}
+            <span class="status">รอคิว</span>
+          {:else if row.job.state === "running"}
+            <span class="status">
+              <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
+            </span>
+          {:else if row.job.state === "done" && row.job.outcome.kind === "compressed"}
+            <button class="status ok link" title="แสดงไฟล์ในโฟลเดอร์" onclick={() => row.job.state === "done" && row.job.outcome.kind === "compressed" && revealItemInDir(row.job.outcome.output)}>
+              {percent(row.job.outcome.original, row.job.outcome.compressed)} ✓
+            </button>
+          {:else if row.job.state === "done"}
+            <span class="status" title="ผลลัพธ์ไม่เล็กกว่าต้นฉบับ จึงเก็บไฟล์เดิมไว้">บีบเพิ่มไม่ได้</span>
+          {:else if row.job.state === "failed"}
+            <span class="status warn" title={row.job.error.detail ?? ""}>{errorLabel[row.job.error.kind]}</span>
+          {:else}
+            <span class="status">{kindLabel[row.kind]}</span>
+          {/if}
+          <button
+            class="icon small"
+            aria-label={row.job.state === "running" ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
+            onclick={() => remove(row)}>✕</button
+          >
         </li>
       {/each}
     </ul>
 
     <footer>
-      <span class="summary">{selected.length} ไฟล์ · {formatSize(selectedBytes)}</span>
-      <button class="ghost" onclick={() => (rows = [])}>ล้างรายการ</button>
-      <button class="primary" disabled title="ส่วนบีบอัดยังไม่พร้อม">เริ่มบีบอัด ({selected.length} ไฟล์)</button>
+      <span class="summary">
+        {selected.length} ไฟล์ · {formatSize(selectedBytes)}{#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{/if}
+      </span>
+      {#if running}
+        <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
+      {:else}
+        <button class="ghost" onclick={() => (rows = [])}>ล้างรายการ</button>
+        <select bind:value={level} aria-label="ระดับการบีบอัด">
+          <option value="low">บีบน้อย (คุณภาพสูง)</option>
+          <option value="medium">บีบกลาง</option>
+          <option value="high">บีบมาก (ไฟล์เล็กสุด)</option>
+        </select>
+        <button class="primary" disabled={todo.length === 0 || !gsPath} onclick={start}>
+          เริ่มบีบอัด ({todo.length} ไฟล์)
+        </button>
+      {/if}
     </footer>
   {/if}
 
@@ -123,7 +238,8 @@
         <input type="checkbox" bind:checked={recursive} />
         ค้นหา PDF ในโฟลเดอร์ย่อยด้วย เมื่อวางโฟลเดอร์
       </label>
-      <p class="todo">ระดับการบีบอัด, ขนาดเป้าหมาย, ที่บันทึกไฟล์ และตัวเลือกอื่นจะตามมาในขั้นถัดไป</p>
+      <p class="todo">ขนาดเป้าหมาย, ที่บันทึกไฟล์ และตัวเลือกอื่นจะตามมาในขั้นถัดไป</p>
+      <p class="todo">Ghostscript: {gsPath ?? "ไม่พบ"}</p>
     </div>
   {/if}
 </main>
@@ -138,6 +254,7 @@
     --accent: #2f6fed;
     --accent-soft: #e6eefe;
     --warn: #b45309;
+    --ok: #15803d;
     font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans Thai", sans-serif;
     font-size: 14px;
     color: var(--fg);
@@ -153,6 +270,7 @@
       --accent: #5b8cff;
       --accent-soft: #24324f;
       --warn: #f59e0b;
+      --ok: #4ade80;
     }
   }
   :global(body) {
@@ -267,6 +385,39 @@
   }
   .status.warn {
     color: var(--warn);
+  }
+  .status.ok {
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .link {
+    border: 0;
+    background: none;
+    padding: 0;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  progress {
+    width: 72px;
+    height: 6px;
+    accent-color: var(--accent);
+  }
+  select {
+    font: inherit;
+    color: inherit;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 8px;
+  }
+  .banner {
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--warn);
+    font-size: 12px;
   }
   footer {
     display: flex;

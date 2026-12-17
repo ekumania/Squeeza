@@ -132,7 +132,7 @@ mod tests {
         fs::write(d.join("photo.jpg"), b"x").unwrap();
         fs::write(d.join("sub").join("deep.pdf"), b"%PDF-1.4").unwrap();
         let dir = d.to_string_lossy().into_owned();
-        let names = |r| collect(&[dir.clone()], r).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        let names = |r| collect(std::slice::from_ref(&dir), r).into_iter().map(|e| e.name).collect::<Vec<_>>();
         assert_eq!(names(false), vec!["top.PDF"]);
         let mut deep = names(true);
         deep.sort();

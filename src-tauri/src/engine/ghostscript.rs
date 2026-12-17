@@ -1,0 +1,185 @@
+//! Finding the Ghostscript executable and building its command line.
+
+use super::Settings;
+use std::path::{Path, PathBuf};
+
+/// Where to look for Ghostscript, in order:
+/// 1. `SQUEEZA_GS` environment variable (handy for tests and odd installs)
+/// 2. next to the Squeeza executable (the bundled sidecar)
+/// 3. the standard install folders (`C:\Program Files\gs\gs*\bin`, Homebrew)
+/// 4. `PATH`
+pub fn locate() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SQUEEZA_GS").map(PathBuf::from)
+        && p.is_file() {
+            return Some(p);
+        }
+    let exe_name = if cfg!(windows) { "gs.exe" } else { "gs" };
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        let p = dir.join(exe_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(p) = standard_install() {
+        return Some(p);
+    }
+    let names: &[&str] = if cfg!(windows) { &["gswin64c.exe", "gs.exe"] } else { &["gs"] };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn standard_install() -> Option<PathBuf> {
+    let mut found = Vec::new();
+    for root in [std::env::var_os("ProgramFiles"), std::env::var_os("ProgramW6432")]
+        .into_iter()
+        .flatten()
+    {
+        let Ok(read) = std::fs::read_dir(Path::new(&root).join("gs")) else { continue };
+        for entry in read.flatten() {
+            let exe = entry.path().join("bin").join("gswin64c.exe");
+            if exe.is_file() {
+                found.push((version_key(&entry.file_name().to_string_lossy()), exe));
+            }
+        }
+    }
+    found.into_iter().max_by(|a, b| a.0.cmp(&b.0)).map(|(_, p)| p)
+}
+
+#[cfg(not(windows))]
+fn standard_install() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/gs", "/usr/local/bin/gs", "/usr/bin/gs"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// "gs10.08.1" -> [10, 8, 1], so gs10 sorts above gs9.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn version_key(dir_name: &str) -> Vec<u32> {
+    dir_name
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+/// JPEG quality 1–100 (like most image apps) to the QFactor Ghostscript wants,
+/// using libjpeg's own quality scale: 50 -> 1.0, 75 -> 0.5, 90 -> 0.2.
+pub fn qfactor(quality: u8) -> f32 {
+    let q = quality.clamp(1, 100) as f32;
+    let scale = if q < 50.0 { 5000.0 / q } else { 200.0 - 2.0 * q };
+    (scale / 100.0).max(0.01)
+}
+
+/// Arguments for one run. The PDF is read from stdin and written to stdout:
+/// Ghostscript on Windows cannot open file names outside the ANSI code page
+/// (Thai names fail), so Squeeza opens the files itself and pipes them.
+/// Ghostscript's own messages ("Page 3") are sent to stderr.
+pub fn args(s: &Settings) -> Vec<String> {
+    let q = qfactor(s.jpeg_quality);
+    let dict = |samples: &str| format!("<< /QFactor {q:.2} /Blend 1 /HSamples {samples} /VSamples {samples} >>");
+    let color = dict("[2 1 1 2]");
+    let gray = dict("[1 1 1 1]");
+    let mut a: Vec<String> = [
+        "-dSAFER",
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-sDEVICE=pdfwrite",
+        "-sstdout=%stderr",
+        "-dCompatibilityLevel=1.5",
+        "-dPDFSETTINGS=/ebook",
+        "-dDetectDuplicateImages=true",
+        "-dCompressFonts=true",
+        "-dSubsetFonts=true",
+        // Re-encode every photo-like image as JPEG at our quality. Left on auto,
+        // Ghostscript often keeps images lossless and the quality setting does nothing.
+        "-dAutoFilterColorImages=false",
+        "-dAutoFilterGrayImages=false",
+        "-dColorImageFilter=/DCTEncode",
+        "-dGrayImageFilter=/DCTEncode",
+        "-dPassThroughJPEGImages=false",
+        "-dPassThroughJPXImages=false",
+        "-dDownsampleColorImages=true",
+        "-dDownsampleGrayImages=true",
+        "-dDownsampleMonoImages=true",
+        "-dColorImageDownsampleType=/Bicubic",
+        "-dGrayImageDownsampleType=/Bicubic",
+        // Black-and-white scans: plain subsampling keeps text edges crisp.
+        "-dMonoImageDownsampleType=/Subsample",
+        "-dColorImageDownsampleThreshold=1.5",
+        "-dGrayImageDownsampleThreshold=1.5",
+        "-dMonoImageDownsampleThreshold=1.5",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    a.push(format!("-dColorImageResolution={}", s.image_dpi));
+    a.push(format!("-dGrayImageResolution={}", s.image_dpi));
+    a.push(format!("-dMonoImageResolution={}", s.mono_dpi));
+    a.push("-sOutputFile=-".into());
+    a.push("-c".into());
+    a.push(format!(
+        "<< /ColorImageDict {color} /ColorACSImageDict {color} /GrayImageDict {gray} /GrayACSImageDict {gray} >> setdistillerparams"
+    ));
+    a.push("-f".into());
+    a.push("-".into());
+    a
+}
+
+/// What a line of Ghostscript output says about progress.
+#[derive(Debug, PartialEq)]
+pub enum Line {
+    /// "Processing pages 1 through 12." -> 12 pages in total
+    Total(u32),
+    /// "Page 3"
+    Page(u32),
+    Other,
+}
+
+pub fn parse_line(line: &str) -> Line {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix("Processing pages ") {
+        let nums: Vec<u32> = rest
+            .trim_end_matches('.')
+            .split(" through ")
+            .filter_map(|n| n.trim().parse().ok())
+            .collect();
+        if let [first, last] = nums[..] {
+            return Line::Total(last.saturating_sub(first) + 1);
+        }
+    } else if let Some(n) = line.strip_prefix("Page ").and_then(|n| n.parse().ok()) {
+        return Line::Page(n);
+    }
+    Line::Other
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_sort_numerically() {
+        assert!(version_key("gs10.08.1") > version_key("gs9.56.1"));
+        assert_eq!(version_key("gs10.08.1"), vec![10, 8, 1]);
+    }
+
+    #[test]
+    fn quality_maps_to_libjpeg_scale() {
+        assert!((qfactor(50) - 1.0).abs() < 1e-6);
+        assert!((qfactor(75) - 0.5).abs() < 1e-6);
+        assert!((qfactor(90) - 0.2).abs() < 1e-6);
+        assert!(qfactor(100) > 0.0);
+        assert!(qfactor(10) > qfactor(40));
+    }
+
+    #[test]
+    fn reads_progress_lines() {
+        assert_eq!(parse_line("Processing pages 1 through 12."), Line::Total(12));
+        assert_eq!(parse_line("Processing pages 3 through 4."), Line::Total(2));
+        assert_eq!(parse_line("Page 7\r"), Line::Page(7));
+        assert_eq!(parse_line("GPL Ghostscript 10.08.1"), Line::Other);
+    }
+}
