@@ -11,17 +11,19 @@
   type Level = "low" | "medium" | "high";
   /// What the footer picker offers: a preset, or "no bigger than N MB".
   type Choice = Level | "target";
-  type Mode = { kind: "level"; level: Level } | { kind: "target"; bytes: number };
+  type Mode = { kind: "level"; level: Level } | { kind: "target"; bytes: number; split: boolean };
+  type Part = { output: string; size: number; pages: [number, number]; over: boolean };
   type Outcome =
     | { kind: "compressed"; output: string; original: number; compressed: number }
     | { kind: "keptOriginal"; original: number; attempted: number }
     | { kind: "alreadySmall"; original: number; target: number }
-    | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number };
+    | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number }
+    | { kind: "split"; parts: Part[]; original: number; target: number };
   type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
   type Job =
     | { state: "idle" }
-    | { state: "queued" }
-    | { state: "running"; page: number; total: number | null; pass: number }
+    | { state: "queued"; mode: Mode }
+    | { state: "running"; page: number; total: number | null; pass: number; passes: number; mode: Mode }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
   type Estimate = {
@@ -31,6 +33,10 @@
     pages: number | null;
     scannedPages: number | null;
     jbig2: boolean;
+    /// Set when estimated in target mode with splitting (see `partCount`).
+    splitEstimated: number | null;
+    splitOverhead: number | null;
+    splitBiggestPage: number | null;
   };
   /// `key` names the settings the estimate is for (see `estKey`).
   type Est =
@@ -45,6 +51,9 @@
   const ESTIMATE_PARALLEL = 2;
   /// Below this saving a file is unticked by default.
   const LITTLE_GAIN = 0.05;
+  /// Files compressed at once. Ghostscript uses one core per file; half the
+  /// cores leaves room for the rest of the machine. Settings will let users change it.
+  const WORKERS = Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
@@ -52,22 +61,44 @@
   let recursive = $state(localStorage.getItem("recursive") === "true");
   let choice = $state<Choice>((localStorage.getItem("choice") as Choice) ?? "medium");
   let targetMb = $state(Number(localStorage.getItem("targetMb")) || 5);
-  let running = $state(false);
-  let stopRequested = false;
+  /// Target mode: cut files that cannot get small enough into parts. Settings will take this over.
+  let split = $state(localStorage.getItem("split") === "true");
+  /// Workers taking files off the queue right now.
+  let workers = 0;
+  /// Files queued since the queue was last empty, for the "X/Y" in the footer.
+  let batch = $state<string[]>([]);
   let gsPath = $state<string | null | undefined>(undefined);
 
   $effect(() => localStorage.setItem("recursive", String(recursive)));
   $effect(() => localStorage.setItem("choice", choice));
   $effect(() => localStorage.setItem("targetMb", String(targetMb)));
+  $effect(() => localStorage.setItem("split", String(split)));
 
   const targetValid = $derived(Number.isFinite(targetMb) && targetMb >= 0.05);
   const mode = $derived<Mode>(
-    choice === "target" ? { kind: "target", bytes: Math.round(targetMb * MB) } : { kind: "level", level: choice },
+    choice === "target"
+      ? { kind: "target", bytes: Math.round(targetMb * MB), split }
+      : { kind: "level", level: choice },
   );
 
-  /// Estimates depend on the preset; in target mode on the strongest settings only,
-  /// so changing the target size does not start new estimates.
-  const estKey = $derived(mode.kind === "target" ? "target" : mode.level);
+  /// Estimates depend on the preset; in target mode on the strongest settings only
+  /// (and the split level, with splitting on), so changing the target size does
+  /// not start new estimates.
+  const estKey = $derived(mode.kind === "target" ? (mode.split ? "target-split" : "target") : mode.level);
+
+  /// About how many parts a file is cut into at `target` bytes a part, as the
+  /// engine does it (`estimate::parts` in Rust): the Medium version is split
+  /// unless its biggest page cannot fit in a part, then the 36 dpi version.
+  function partCount(v: Estimate, target: number): number | null {
+    if (v.splitEstimated === null || v.splitOverhead === null) return null;
+    const overhead = v.splitOverhead;
+    const fits = v.splitBiggestPage !== null && v.splitBiggestPage + overhead <= target * 0.97;
+    const size = fits ? v.splitEstimated : v.estimated;
+    const perPart = Math.floor(target * 0.95) - overhead;
+    if (perPart <= 0) return null;
+    const count = Math.max(1, Math.ceil(Math.max(0, size - overhead) / perPart));
+    return v.pages ? Math.min(count, v.pages) : count;
+  }
 
   let estimating = 0;
 
@@ -146,18 +177,47 @@
     if (mode.kind === "target") {
       if (v.original <= mode.bytes) return { text: "เล็กพออยู่แล้ว", tone: "muted", title };
       if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
+      const parts = mode.split ? partCount(v, mode.bytes) : null;
+      if (parts !== null) {
+        const why = `บีบแรงสุดได้ ~${formatSize(v.estimated)} จึงแบ่งเป็นไฟล์ละไม่เกิน ${formatSize(mode.bytes)}`;
+        return { text: `แบ่ง ~${parts} ไฟล์ ✂`, title: [why, title].filter(Boolean).join("\n") };
+      }
       return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
     }
     if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
     return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}`, title };
   }
 
-  /// The file Squeeza wrote for this outcome, if any.
+  /// The file Squeeza wrote for this outcome (the first part, for a split), if any.
   function written(o: Outcome): { output: string; original: number; compressed: number } | null {
+    if (o.kind === "split") {
+      return { output: o.parts[0].output, original: o.original, compressed: o.parts.reduce((n, p) => n + p.size, 0) };
+    }
     return o.kind === "compressed" || o.kind === "targetMissed" ? o : null;
   }
 
+  /// One line per part, for the tooltip of a split file.
+  function partsTitle(o: Extract<Outcome, { kind: "split" }>): string {
+    const lines = o.parts.map((p, i) => {
+      const pages = p.pages[0] === p.pages[1] ? `หน้า ${p.pages[0]}` : `หน้า ${p.pages[0]}–${p.pages[1]}`;
+      return `ไฟล์ที่ ${i + 1}: ${pages} · ${formatSize(p.size)}${p.over ? " ⚠ หน้าเดียวก็เกินขนาด" : ""}`;
+    });
+    return [...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
+  }
+
   const selected = $derived(rows.filter((r) => r.selected && r.kind === "pdf"));
+  const busy = (r: Row) => r.job.state === "queued" || r.job.state === "running";
+  /// Something is queued or being compressed.
+  const running = $derived(rows.some(busy));
+  /// Of the files queued since the queue was last empty, and still in the list
+  /// (cancelled ones fall out): how many there are, and how many are finished.
+  const progress = $derived.by(() => {
+    const inBatch = rows.filter((r) => batch.includes(r.path) && r.job.state !== "idle");
+    return {
+      total: inBatch.length,
+      finished: inBatch.filter((r) => r.job.state === "done" || r.job.state === "failed").length,
+    };
+  });
   const todo = $derived(selected.filter((r) => r.job.state === "idle" || r.job.state === "failed"));
   const selectedBytes = $derived(selected.reduce((n, r) => n + r.size, 0));
   const saved = $derived(
@@ -177,35 +237,51 @@
       : 0,
   );
 
-  async function start() {
-    running = true;
-    stopRequested = false;
-    const batch = todo.map((r) => r.path);
-    const runMode = mode; // settings changed mid-run apply to the next batch
-    for (const r of rows) if (batch.includes(r.path)) r.job = { state: "queued" };
-    for (const path of batch) {
-      const row = rows.find((r) => r.path === path);
-      if (!row) continue; // removed from the list meanwhile
-      if (stopRequested) {
-        row.job = { state: "idle" };
-        continue;
-      }
-      row.job = { state: "running", page: 0, total: null, pass: 1 };
+  /// Queues the ticked files with the current settings. Each file keeps the
+  /// settings it was queued with, so changing them while files run affects
+  /// only files queued afterwards.
+  function start() {
+    const runMode = mode;
+    if (!running) batch = [];
+    for (const r of todo) {
+      r.job = { state: "queued", mode: runMode };
+      if (!batch.includes(r.path)) batch.push(r.path);
+    }
+    while (workers < WORKERS && rows.some((r) => r.job.state === "queued")) {
+      workers++;
+      work().finally(() => {
+        workers--;
+        if (workers === 0) pump(); // files added while compressing still need estimates
+      });
+    }
+  }
+
+  /// Compresses queued files one after another until none is left.
+  async function work() {
+    for (;;) {
+      const row = rows.find((r) => r.job.state === "queued");
+      if (!row || row.job.state !== "queued") return;
+      const { path } = row;
+      const runMode = row.job.mode;
+      row.job = { state: "running", page: 0, total: null, pass: 1, passes: 1, mode: runMode };
+      let job: Job;
       try {
-        const outcome = await invoke<Outcome>("compress_file", { path, mode: runMode });
-        row.job = { state: "done", outcome };
+        job = { state: "done", outcome: await invoke<Outcome>("compress_file", { path, mode: runMode }) };
       } catch (e) {
         const error = e as EngineError;
-        row.job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
+        job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
       }
+      // Look the row up again: it may have been removed (and added back) meanwhile.
+      const now = rows.find((r) => r.path === path);
+      if (now?.job.state === "running") now.job = job;
     }
-    running = false;
-    pump(); // files added while compressing still need estimates
   }
 
   function cancelAll() {
-    stopRequested = true;
-    for (const r of rows) if (r.job.state === "running") invoke("cancel_compress", { path: r.path });
+    for (const r of rows) {
+      if (r.job.state === "queued") r.job = { state: "idle" };
+      else if (r.job.state === "running") invoke("cancel_compress", { path: r.path });
+    }
   }
 
   function percent(before: number, after: number): string {
@@ -266,9 +342,9 @@
     invoke<string | null>("ghostscript_path").then((p) => (gsPath = p));
     type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number };
     const unlistenProgress = listen<ProgressEvent>("compress-progress", (e) => {
-      const { path, page, total, pass } = e.payload;
+      const { path, page, total, pass, passes } = e.payload;
       const row = rows.find((r) => r.path === path);
-      if (row && row.job.state === "running") row.job = { state: "running", page, total, pass };
+      if (row && row.job.state === "running") row.job = { ...row.job, page, total, pass, passes };
     });
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       const p = event.payload;
@@ -319,7 +395,7 @@
             type="checkbox"
             bind:checked={row.selected}
             onchange={() => (row.touched = true)}
-            disabled={row.kind !== "pdf" || running}
+            disabled={row.kind !== "pdf" || busy(row)}
             aria-label={`เลือก ${row.name}`}
           />
           <span class="name" title={row.path}>{row.name}</span>
@@ -335,10 +411,23 @@
           {:else if row.job.state === "queued"}
             <span class="status">รอคิว</span>
           {:else if row.job.state === "running"}
+            {@const splitting = row.job.mode.kind === "target" && row.job.mode.split && row.job.passes === 3 && row.job.pass === 3}
             <span class="status">
-              {#if row.job.pass > 1}รอบ {row.job.pass}{/if}
+              {#if splitting}กำลังแบ่ง…{:else if row.job.pass > 1}รอบ {row.job.pass}{/if}
               <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
             </span>
+          {:else if row.job.state === "done" && row.job.outcome.kind === "split" && result}
+            {@const o = row.job.outcome}
+            {@const over = o.parts.filter((p) => p.over).length}
+            <button
+              class="status link"
+              class:ok={over === 0}
+              class:warn={over > 0}
+              title={(over > 0 ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") + partsTitle(o)}
+              onclick={() => revealItemInDir(result.output)}
+            >
+              {o.parts.length} ไฟล์ {over > 0 ? "⚠" : "✓"}
+            </button>
           {:else if row.job.state === "done" && result}
             {@const missed = row.job.outcome.kind === "targetMissed"}
             <button
@@ -365,21 +454,29 @@
           {/if}
           <button
             class="icon small"
-            aria-label={row.job.state === "running" ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
+            aria-label={busy(row) ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
             onclick={() => remove(row)}>✕</button
           >
         </li>
       {/each}
     </ul>
 
-    <footer>
+    <!-- Target mode has more controls than fit beside the buttons: they get a row of their own. -->
+    <footer class:wide={choice === "target"}>
       <span class="summary">
-        {selected.length} ไฟล์ · {formatSize(selectedBytes)}{#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
+        {#if running}
+          กำลังบีบ {progress.finished}/{progress.total} ไฟล์
+        {:else}
+          {selected.length} ไฟล์ · {formatSize(selectedBytes)}
+        {/if}
+        {#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0 && !running}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
       </span>
       {#if running}
         <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
       {:else}
         <button class="ghost" onclick={clearAll}>ล้างรายการ</button>
+      {/if}
+      {#if !running || todo.length > 0}
         <div class="mode">
           <select bind:value={choice} aria-label="ระดับการบีบอัด">
             <option value="low">บีบน้อย (คุณภาพสูง)</option>
@@ -392,10 +489,14 @@
               <input type="number" min="0.05" step="0.5" bind:value={targetMb} aria-label="ขนาดเป้าหมาย (MB)" />
               MB
             </label>
+            <label class="split" title="ไฟล์ที่บีบแรงสุดแล้วยังเกินขนาด จะแบ่งเป็นหลายไฟล์ ไฟล์ละไม่เกินขนาดนี้">
+              <input type="checkbox" bind:checked={split} />
+              แบ่งไฟล์ถ้าบีบไม่ถึง
+            </label>
           {/if}
         </div>
         <button class="primary" disabled={todo.length === 0 || !gsPath || (choice === "target" && !targetValid)} onclick={start}>
-          เริ่มบีบอัด ({todo.length} ไฟล์)
+          {running ? "เพิ่มเข้าคิว" : "เริ่มบีบอัด"} ({todo.length} ไฟล์)
         </button>
       {/if}
     </footer>
@@ -609,6 +710,13 @@
     border-radius: 8px;
     padding: 6px 8px;
   }
+  .split {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
   .target.invalid input {
     border-color: var(--warn);
   }
@@ -631,6 +739,17 @@
     flex-basis: 100%;
     color: var(--muted);
     font-size: 12px;
+  }
+  footer.wide .mode {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+  }
+  footer.wide .ghost,
+  footer.wide .primary {
+    order: 1;
+  }
+  footer.wide .primary {
+    margin-left: auto;
   }
   .ghost,
   .primary {

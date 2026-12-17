@@ -177,6 +177,12 @@ mod tests {
         assert_eq!(output(&d.join("out.tmp")).unwrap().path, d.join("out.tmp"));
     }
 
+    /// What Ghostscript is given for a Thai path: on Windows something ASCII
+    /// (an 8.3 name or a stand-in), elsewhere the UTF-8 path itself.
+    fn openable_for_gs(given: &Path, original: &Path) -> bool {
+        if cfg!(windows) { is_ascii(given) } else { given == original }
+    }
+
     #[test]
     fn thai_paths_become_openable_and_stand_ins_are_cleaned_up() {
         let d = tmp("thai").join("โฟลเดอร์ ไทย");
@@ -185,7 +191,7 @@ mod tests {
         fs::write(&f, b"%PDF-1.4").unwrap();
 
         let gs_in = input(&f).unwrap();
-        assert!(is_ascii(&gs_in.path), "{}", gs_in.path.display());
+        assert!(openable_for_gs(&gs_in.path, &f), "{}", gs_in.path.display());
         assert_eq!(fs::read(&gs_in.path).unwrap(), b"%PDF-1.4");
         let stand_in = gs_in.stand_in.clone();
         drop(gs_in);
@@ -196,7 +202,7 @@ mod tests {
 
         let dest = d.join("result.tmp");
         let gs_out = output(&dest).unwrap();
-        assert!(is_ascii(&gs_out.path));
+        assert!(openable_for_gs(&gs_out.path, &dest), "{}", gs_out.path.display());
         fs::write(&gs_out.path, b"out").unwrap();
         gs_out.finish().unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"out");

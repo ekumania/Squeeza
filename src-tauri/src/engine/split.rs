@@ -1,0 +1,561 @@
+//! Splitting an already compressed PDF into several files, each at most a given size.
+//!
+//! Pages are cut apart with lopdf; images are not touched again, so splitting
+//! costs no quality and takes about as long as writing the files.
+//!
+//! Each part is guessed from the per-page byte counts of `analyze`, then built
+//! and measured. Parts that come out too big lose pages; parts that come out
+//! well under the limit gain pages, a couple of times at most. A part of one
+//! page that is still too big is kept and flagged `over`.
+
+use super::analyze::{analyze_doc, Analysis};
+use super::target::{search, settings_for, Done, Try, MIN_DPI};
+use super::{run_once, Error, Level, Outcome, Progress, TempFile};
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    pub output: String,
+    pub size: u64,
+    /// First and last page of the original file in this part, from 1.
+    pub pages: (u32, u32),
+    /// A single page bigger than the limit on its own.
+    pub over: bool,
+}
+
+/// Where each guess aims, as a share of the limit.
+const AIM: f64 = 0.97;
+/// A part under this share of the limit tries to take more pages.
+const GROW_BELOW: f64 = 0.9;
+/// How many times one part may grow after its first build.
+const MAX_GROWS: u32 = 2;
+
+/// Catalog entries that point at pages or carry page numbers; after a split
+/// they would point at pages that are gone or count from the wrong page.
+const CATALOG_DROPS: [&[u8]; 6] = [b"Outlines", b"PageLabels", b"OpenAction", b"StructTreeRoot", b"MarkInfo", b"PageMode"];
+/// Page attributes a page may inherit from the nodes above it in the page tree.
+const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+/// How many runs a file that gets split takes: the check at the strongest
+/// settings, the compression at `SPLIT_LEVEL`, and the split itself.
+const SPLIT_PASSES: u32 = 3;
+/// Splitting already gets the file under the target, so it need not be squeezed
+/// to 36 dpi, which is barely readable.
+pub const SPLIT_LEVEL: Level = Level::Medium;
+
+/// Like `target::compress_to_target`, but when even the strongest settings stay
+/// above `target`, compresses at `SPLIT_LEVEL` and splits the result into parts
+/// of at most `target` bytes, named after `output` (see `split`).
+pub fn compress_to_target_or_split(
+    gs: &Path,
+    input: &Path,
+    output: &Path,
+    target: u64,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Outcome, Error> {
+    let original = fs::metadata(input)?.len();
+    if original <= target {
+        return Ok(Outcome::AlreadySmall { original, target });
+    }
+
+    // Pass 1: can the strongest settings reach the target at all?
+    let strongest = TempFile::next_to(output);
+    let size = run_once(gs, input, &strongest.0, &settings_for(MIN_DPI), None, cancel, |page, total| {
+        on_progress(Progress { page, total, pass: 1, passes: SPLIT_PASSES })
+    })?;
+    if size <= target {
+        // Yes: search as usual, with this run as its first pass.
+        let done = Done { tried: Try { dpi: MIN_DPI, size }, file: strongest };
+        return search(gs, input, output, target, original, Some(done), cancel, on_progress);
+    }
+
+    // Pass 2: compress the whole file for splitting.
+    let medium = TempFile::next_to(output);
+    let medium_size = run_once(gs, input, &medium.0, &SPLIT_LEVEL.settings(), None, cancel, |page, total| {
+        on_progress(Progress { page, total, pass: 2, passes: SPLIT_PASSES })
+    })?;
+    // Split the Medium version, unless its biggest page would not fit in a part
+    // (sharp scans): then the 36 dpi version from pass 1, which is the closest
+    // to fitting. Ghostscript can make some files bigger: never split those.
+    let medium = (medium_size < original).then(|| Loaded::open(&medium.0)).transpose()?;
+    let source = match medium {
+        Some(m) if fits(&m.analysis, target) || size >= original => m,
+        _ if size < original => Loaded::open(&strongest.0)?,
+        Some(m) => m,
+        None => Loaded::open(input)?,
+    };
+
+    // Pass 3: split.
+    let parts = split_loaded(source, output, target, cancel, |page, total| {
+        on_progress(Progress { page, total: Some(total), pass: 3, passes: SPLIT_PASSES })
+    })?;
+    Ok(Outcome::Split { parts, original, target })
+}
+
+/// Splits `source` into parts of at most `limit` bytes, named after `base`:
+/// `report_compressed.pdf` gives `report_compressed_part1.pdf`, `_part2`, …
+/// (or `_part1 (2).pdf`, … when any of those names is taken).
+///
+/// Nothing is written next to `base` until every part is done, so a cancel or
+/// an error leaves no partial set behind. `on_part(last_page, pages)` is
+/// called after each part.
+#[cfg(test)]
+pub fn split(
+    source: &Path,
+    base: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+    on_part: impl FnMut(u32, u32),
+) -> Result<Vec<Part>, Error> {
+    split_loaded(Loaded::open(source)?, base, limit, cancel, on_part)
+}
+
+/// Whether every page of the file fits in a part of `limit` bytes, with what each part carries besides.
+pub fn fits(analysis: &Analysis, limit: u64) -> bool {
+    analysis.biggest_page() + analysis.part_overhead() <= (limit as f64 * AIM) as u64
+}
+
+/// A PDF read for splitting.
+struct Loaded {
+    doc: Document,
+    analysis: Analysis,
+}
+
+impl Loaded {
+    fn open(path: &Path) -> Result<Self, Error> {
+        let doc = Document::load(path).map_err(|e| Error::Io(format!("cannot read the compressed PDF: {e}")))?;
+        let analysis = analyze_doc(&doc).ok_or_else(|| Error::Io("the compressed PDF is encrypted".into()))?;
+        Ok(Loaded { doc, analysis })
+    }
+}
+
+fn split_loaded(
+    source: Loaded,
+    base: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+    mut on_part: impl FnMut(u32, u32),
+) -> Result<Vec<Part>, Error> {
+    let Loaded { mut doc, analysis } = source;
+    if let Ok(catalog) = doc.catalog_mut() {
+        for key in CATALOG_DROPS {
+            catalog.remove(key);
+        }
+    }
+    let page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    let total = page_ids.len() as u32;
+    let page_bytes = &analysis.page_bytes;
+    // What each part carries besides its pages. Starts from the fonts, then
+    // follows what the parts actually measure.
+    let mut overhead = analysis.part_overhead();
+    let sum = |first: u32, last: u32| -> u64 { page_bytes[first as usize - 1..last as usize].iter().sum() };
+    // The last page of a part from `first` whose guessed size stays within the aim.
+    let guess = |first: u32, overhead: u64| -> u32 {
+        let budget = (limit as f64 * AIM) as u64;
+        let mut size = overhead + page_bytes[first as usize - 1];
+        let mut last = first;
+        while last < total && size + page_bytes[last as usize] <= budget {
+            size += page_bytes[last as usize];
+            last += 1;
+        }
+        last
+    };
+
+    let mut parts: Vec<(TempFile, Part)> = Vec::new();
+    let mut first = 1;
+    while first <= total {
+        let mut last = guess(first, overhead);
+        // The longest run of pages known to fit, and the shortest known not to.
+        let mut fits: Option<(u32, Vec<u8>)> = None;
+        let mut too_big: Option<u32> = None;
+        let mut grows = 0;
+        let (last, bytes) = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let bytes = build(&doc, &page_ids, first, last)?;
+            let size = bytes.len() as u64;
+            overhead = size.saturating_sub(sum(first, last));
+            #[cfg(test)]
+            eprintln!("  pages {first}-{last}: {size} bytes");
+
+            let next = if size <= limit {
+                let small = (size as f64) < limit as f64 * GROW_BELOW;
+                fits = Some((last, bytes));
+                let ceiling = too_big.map_or(total, |t| t - 1);
+                let more = guess(first, overhead).min(ceiling);
+                if small && grows < MAX_GROWS && more > last {
+                    grows += 1;
+                    more
+                } else {
+                    break fits.take().expect("just set");
+                }
+            } else if last == first {
+                break (last, bytes);
+            } else {
+                too_big = Some(last);
+                let count = last - first + 1;
+                let scaled = (count as f64 * limit as f64 / size as f64 * 0.98) as u32;
+                let floor = fits.as_ref().map_or(first, |(l, _)| *l + 1);
+                let shorter = first + scaled.clamp(1, count - 1) - 1;
+                if shorter < floor {
+                    // Already measured: the run that fits is the best there is.
+                    break fits.take().expect("a run under `floor` fits");
+                }
+                shorter
+            };
+            last = next;
+        };
+
+        let tmp = TempFile::next_to(base);
+        fs::write(&tmp.0, &bytes)?;
+        let size = bytes.len() as u64;
+        parts.push((tmp, Part { output: String::new(), size, pages: (first, last), over: size > limit }));
+        on_part(last, total);
+        first = last + 1;
+    }
+
+    let names = part_paths(base, parts.len());
+    let mut done: Vec<Part> = Vec::with_capacity(parts.len());
+    for ((tmp, mut part), name) in parts.into_iter().zip(names) {
+        if let Err(e) = tmp.persist(&name) {
+            // Take back the parts already moved into place: half a set is no use.
+            for p in &done {
+                let _ = fs::remove_file(&p.output);
+            }
+            return Err(e.into());
+        }
+        part.output = name.to_string_lossy().into_owned();
+        done.push(part);
+    }
+    Ok(done)
+}
+
+/// The pages `first..=last` of `doc` as a PDF of their own, with everything
+/// only the other pages used left out.
+fn build(doc: &Document, page_ids: &[ObjectId], first: u32, last: u32) -> Result<Vec<u8>, Error> {
+    let keep = &page_ids[first as usize - 1..last as usize];
+    let gone: HashSet<ObjectId> =
+        page_ids.iter().enumerate().filter(|(i, _)| *i + 1 < first as usize || *i + 1 > last as usize).map(|(_, id)| *id).collect();
+
+    let mut part = doc.clone();
+    let root_pages = part
+        .catalog()
+        .and_then(|c| c.get(b"Pages"))
+        .and_then(Object::as_reference)
+        .map_err(|e| Error::Io(format!("the compressed PDF has no page tree: {e}")))?;
+
+    // A flat page tree: every kept page hangs straight off the root, carrying
+    // what it used to inherit from the nodes in between.
+    for &id in keep {
+        let inherited = inherited_attributes(&part, id);
+        if let Ok(page) = part.get_dictionary_mut(id) {
+            for (key, value) in inherited {
+                page.set(key, value);
+            }
+            page.set("Parent", Object::Reference(root_pages));
+        }
+    }
+    let pages = part.get_dictionary_mut(root_pages).map_err(|e| Error::Io(e.to_string()))?;
+    pages.set("Kids", keep.iter().map(|id| Object::Reference(*id)).collect::<Vec<_>>());
+    pages.set("Count", keep.len() as i64);
+
+    // Links, form fields and the like that point at pages now gone would keep
+    // those pages, and everything on them, in the file.
+    part.traverse_objects(|o| {
+        if matches!(o, Object::Reference(id) if gone.contains(id)) {
+            *o = Object::Null;
+        }
+    });
+    for &id in keep {
+        drop_dead_links(&mut part, id);
+    }
+    part.prune_objects();
+
+    let mut bytes = Vec::new();
+    part.save_modern(&mut bytes).map_err(|e| Error::Io(format!("cannot write a part: {e}")))?;
+    Ok(bytes)
+}
+
+/// Inheritable attributes the page lacks itself but gets from a node above it.
+fn inherited_attributes(doc: &Document, page: ObjectId) -> Vec<(Vec<u8>, Object)> {
+    let Ok(dict) = doc.get_dictionary(page) else { return Vec::new() };
+    let mut missing: Vec<&[u8]> = INHERITED.iter().copied().filter(|k| !dict.has(k)).collect();
+    let mut found = Vec::new();
+    let mut node: &Dictionary = dict;
+    for _ in 0..32 {
+        let Ok(parent) = node.get(b"Parent").and_then(Object::as_reference).and_then(|id| doc.get_dictionary(id)) else {
+            break;
+        };
+        missing.retain(|k| match parent.get(k) {
+            Ok(v) => {
+                found.push((k.to_vec(), v.clone()));
+                false
+            }
+            Err(_) => true,
+        });
+        if missing.is_empty() {
+            break;
+        }
+        node = parent;
+    }
+    found
+}
+
+/// Removes link annotations from `page` whose destination page was cut off.
+fn drop_dead_links(doc: &mut Document, page: ObjectId) {
+    let annots = match doc.get_dictionary(page).and_then(|p| p.get(b"Annots")) {
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(Object::Reference(id)) => match doc.get_object(*id).and_then(Object::as_array) {
+            Ok(a) => a.clone(),
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    let kept: Vec<Object> = annots.into_iter().filter(|a| !is_dead_link(doc, a)).collect();
+    if let Ok(p) = doc.get_dictionary_mut(page) {
+        if kept.is_empty() {
+            p.remove(b"Annots");
+        } else {
+            p.set("Annots", kept);
+        }
+    }
+}
+
+fn is_dead_link(doc: &Document, annot: &Object) -> bool {
+    let dict = match annot {
+        Object::Reference(id) => doc.get_dictionary(*id),
+        other => other.as_dict(),
+    };
+    let Ok(dict) = dict else { return annot == &Object::Null };
+    if !dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Link") {
+        return false;
+    }
+    let dest = dict.get(b"Dest").ok().or_else(|| {
+        let action = dict.get(b"A").ok().and_then(|a| doc.dereference(a).ok()).and_then(|(_, a)| a.as_dict().ok())?;
+        action.get(b"S").and_then(Object::as_name).is_ok_and(|s| s == b"GoTo").then(|| action.get(b"D").ok())?
+    });
+    matches!(dest, Some(Object::Array(d)) if d.first().is_none_or(|p| p == &Object::Null))
+}
+
+/// `count` free names for the parts, all with the same `(n)` mark if one is needed.
+fn part_paths(base: &Path, count: usize) -> Vec<PathBuf> {
+    let dir = base.parent().unwrap_or(Path::new("."));
+    let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let names = |mark: String| -> Vec<PathBuf> {
+        (1..=count).map(|k| dir.join(format!("{stem}_part{k}{mark}.pdf"))).collect()
+    };
+    let mut candidate = names(String::new());
+    let mut n = 2;
+    while candidate.iter().any(|p| p.exists()) {
+        candidate = names(format!(" ({n})"));
+        n += 1;
+    }
+    candidate
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::engine::target::MAX_PASSES;
+    use crate::engine::tests::{make_pdf, no_temp_files_left, setup, MIXED_PS};
+    use std::process::Command;
+
+    /// 30 pages: every fifth is text, the rest noisy images (each its own seed, so
+    /// Ghostscript cannot share them). Two bookmarks, and a link on page 1 to page 30.
+    pub(crate) const BOOK_PS: &str = "%!PS
+/scan { srand /w 200 def /h 260 def /row w 3 mul string def
+  gsave 612 792 scale
+  w h 8 [w 0 0 h neg 0 h] { 0 1 w 3 mul 1 sub { row exch rand -16 bitshift 63 and 128 add put } for row }
+  false 3 colorimage grestore } def
+[/Title (Start) /Page 1 /OUT pdfmark
+[/Title (Middle) /Page 15 /OUT pdfmark
+1 1 30 { /p exch def
+  p 1 eq { [/Rect [72 72 300 100] /Page 30 /View [/XYZ null null null] /Subtype /Link /ANN pdfmark } if
+  p 5 mod 0 eq { /Helvetica findfont 20 scalefont setfont 72 720 moveto (Text page) show } { p scan } ifelse
+  showpage } for
+";
+
+    fn book(name: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        let (gs, d) = setup(name)?;
+        let input = make_pdf(&gs, &d, "book.pdf", BOOK_PS, &[]);
+        Some((gs, d, input))
+    }
+
+    /// Ghostscript reads the file through without complaint.
+    fn opens_cleanly(gs: &Path, file: &Path) -> bool {
+        let out = Command::new(gs).args(["-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=nullpage"]).arg(file).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        out.status.success() && !text.contains("rror")
+    }
+
+    /// Parts cover every page once, in order.
+    fn covers_all_pages(parts: &[Part], total: u32) -> bool {
+        let mut next = 1;
+        for p in parts {
+            if p.pages.0 != next || p.pages.1 < p.pages.0 {
+                return false;
+            }
+            next = p.pages.1 + 1;
+        }
+        next == total + 1
+    }
+
+    #[test]
+    fn every_part_fits_and_all_pages_are_kept() {
+        let Some((gs, d, input)) = book("split") else { return };
+        let original = fs::metadata(&input).unwrap().len();
+        let limit = 600_000;
+        let base = d.join("หนังสือ เล่มหนึ่ง_compressed.pdf");
+        let mut reported = Vec::new();
+        let parts = split(&input, &base, limit, &AtomicBool::new(false), |page, total| reported.push((page, total))).unwrap();
+
+        assert!(parts.len() >= 2, "{parts:?}");
+        assert!(covers_all_pages(&parts, 30), "{parts:?}");
+        // Little is wasted: no more parts than the bytes need, plus one.
+        assert!(parts.len() as u64 <= original.div_ceil(limit * 85 / 100) + 1, "{original} bytes -> {parts:?}");
+        assert_eq!(reported.last(), Some(&(30, 30)));
+        for (k, part) in parts.iter().enumerate() {
+            let path = Path::new(&part.output);
+            assert!(path.ends_with(format!("หนังสือ เล่มหนึ่ง_compressed_part{}.pdf", k + 1)), "{}", part.output);
+            assert_eq!(fs::metadata(path).unwrap().len(), part.size);
+            assert!(part.size <= limit && !part.over, "{part:?}");
+            let doc = Document::load(path).unwrap();
+            assert_eq!(doc.get_pages().len() as u32, part.pages.1 - part.pages.0 + 1, "{part:?}");
+            assert!(!doc.catalog().unwrap().has(b"Outlines"));
+            if k == 0 {
+                // The link to page 30 goes, or it would pull page 30 into this part.
+                let first = *doc.get_pages().get(&1).unwrap();
+                assert!(!doc.get_dictionary(first).unwrap().has(b"Annots"));
+            }
+            assert!(opens_cleanly(&gs, path), "{}", part.output);
+        }
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn a_page_bigger_than_the_limit_gets_a_part_of_its_own() {
+        let Some((gs, d, input)) = book("split-over") else { return };
+        // Every image page is bigger than this; the text pages are far smaller.
+        let limit = 60_000;
+        let base = d.join("book_compressed.pdf");
+        let parts = split(&input, &base, limit, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(covers_all_pages(&parts, 30), "{parts:?}");
+        assert!(parts.iter().any(|p| p.over), "{parts:?}");
+        for part in &parts {
+            if part.over {
+                assert_eq!(part.pages.0, part.pages.1, "{part:?}");
+                assert!(part.size > limit);
+            } else {
+                assert!(part.size <= limit, "{part:?}");
+            }
+            assert!(opens_cleanly(&gs, Path::new(&part.output)), "{}", part.output);
+        }
+    }
+
+    #[test]
+    fn taken_names_move_the_whole_set_aside() {
+        let Some((_, d, input)) = book("split-names") else { return };
+        let base = d.join("book_compressed.pdf");
+        fs::write(d.join("book_compressed_part2.pdf"), b"someone else's").unwrap();
+        let parts = split(&input, &base, 1_500_000, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(parts.len() >= 2);
+        for (k, part) in parts.iter().enumerate() {
+            assert!(part.output.ends_with(&format!("book_compressed_part{} (2).pdf", k + 1)), "{}", part.output);
+        }
+        assert_eq!(fs::read(d.join("book_compressed_part2.pdf")).unwrap(), b"someone else's");
+    }
+
+    /// The size the strongest settings give: targets below it cannot be reached.
+    fn strongest_size(gs: &Path, d: &Path, input: &Path) -> u64 {
+        let tmp = TempFile::next_to(&d.join("x.pdf"));
+        run_once(gs, input, &tmp.0, &settings_for(MIN_DPI), None, &AtomicBool::new(false), |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn unreachable_target_compresses_then_splits() {
+        let Some((gs, d, input)) = book("or-split") else { return };
+        let target = strongest_size(&gs, &d, &input) / 3;
+        let output = crate::engine::output_path(&input, "_compressed");
+        let mut passes = Vec::new();
+        let outcome = compress_to_target_or_split(&gs, &input, &output, target, &AtomicBool::new(false), |p| {
+            if passes.last() != Some(&(p.pass, p.passes)) {
+                passes.push((p.pass, p.passes));
+            }
+        })
+        .unwrap();
+        let Outcome::Split { parts, original, target: t } = outcome else { panic!("{outcome:?}") };
+        assert_eq!((original, t), (fs::metadata(&input).unwrap().len(), target));
+        assert_eq!(passes, vec![(1, 3), (2, 3), (3, 3)]);
+        assert!(parts.len() >= 3, "{parts:?}");
+        assert!(covers_all_pages(&parts, 30), "{parts:?}");
+        for (k, part) in parts.iter().enumerate() {
+            assert!(part.size <= target && !part.over, "{part:?}");
+            assert!(part.output.ends_with(&format!("book_compressed_part{}.pdf", k + 1)), "{}", part.output);
+            assert!(opens_cleanly(&gs, Path::new(&part.output)));
+        }
+        assert!(!output.exists(), "no unsplit file is written");
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn reachable_target_is_searched_from_the_first_run() {
+        let Some((gs, d)) = setup("or-split-reach") else { return };
+        let input = make_pdf(&gs, &d, "mixed.pdf", MIXED_PS, &[]);
+        let target = 150_000;
+        let output = crate::engine::output_path(&input, "_compressed");
+        let mut passes = Vec::new();
+        let outcome = compress_to_target_or_split(&gs, &input, &output, target, &AtomicBool::new(false), |p| {
+            if passes.last() != Some(&(p.pass, p.passes)) {
+                passes.push((p.pass, p.passes));
+            }
+        })
+        .unwrap();
+        let Outcome::Compressed { compressed, .. } = outcome else { panic!("{outcome:?}") };
+        assert!(compressed <= target && compressed as f64 >= target as f64 * 0.5, "{compressed}");
+        assert_eq!(passes[0], (1, 3));
+        // The search goes on from pass 1 rather than starting over.
+        for (k, &(pass, of)) in passes.iter().enumerate().skip(1) {
+            assert_eq!((pass, of), (k as u32 + 1, MAX_PASSES), "{passes:?}");
+        }
+        assert!(output.is_file());
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn small_files_are_left_alone() {
+        let Some((gs, d, input)) = book("or-split-small") else { return };
+        let output = crate::engine::output_path(&input, "_compressed");
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &AtomicBool::new(false), |_| {});
+        assert!(matches!(outcome, Ok(Outcome::AlreadySmall { .. })), "{outcome:?}");
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn cancelling_compress_or_split_leaves_nothing_behind() {
+        let Some((gs, d, input)) = book("or-split-cancel") else { return };
+        let output = crate::engine::output_path(&input, "_compressed");
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &AtomicBool::new(true), |_| {});
+        assert_eq!(outcome, Err(Error::Cancelled));
+        assert!(fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("_compressed")));
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn cancel_leaves_nothing_behind() {
+        let Some((_, d, input)) = book("split-cancel") else { return };
+        let base = d.join("book_compressed.pdf");
+        let result = split(&input, &base, 600_000, &AtomicBool::new(true), |_, _| {});
+        assert_eq!(result, Err(Error::Cancelled));
+        let files: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(files.iter().all(|f| !f.to_string_lossy().contains("_part")), "{files:?}");
+        assert!(no_temp_files_left(&d));
+    }
+}
