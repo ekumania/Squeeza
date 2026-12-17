@@ -461,7 +461,8 @@
       {/each}
     </ul>
 
-    <footer>
+    <!-- Target mode has more controls than fit beside the buttons: they get a row of their own. -->
+    <footer class:wide={choice === "target"}>
       <span class="summary">
         {#if running}
           กำลังบีบ {progress.finished}/{progress.total} ไฟล์
@@ -738,6 +739,17 @@
     flex-basis: 100%;
     color: var(--muted);
     font-size: 12px;
+  }
+  footer.wide .mode {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+  }
+  footer.wide .ghost,
+  footer.wide .primary {
+    order: 1;
+  }
+  footer.wide .primary {
+    margin-left: auto;
   }
   .ghost,
   .primary {
