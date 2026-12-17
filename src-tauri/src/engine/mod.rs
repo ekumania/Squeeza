@@ -1,6 +1,8 @@
 //! Compressing one PDF with Ghostscript.
 
 pub mod ghostscript;
+mod paths;
+pub mod target;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -21,6 +23,9 @@ pub struct Settings {
     pub mono_dpi: u32,
     /// JPEG quality 1–100 for re-encoded images.
     pub jpeg_quality: u8,
+    /// Only images at least this many times sharper than the target DPI are scaled down.
+    /// 1.5 skips images that are barely over; 1.0 makes size follow DPI smoothly.
+    pub downsample_threshold: f32,
 }
 
 /// The presets offered in the UI.
@@ -38,9 +43,9 @@ pub enum Level {
 impl Level {
     pub fn settings(self) -> Settings {
         match self {
-            Level::Low => Settings { image_dpi: 300, mono_dpi: 600, jpeg_quality: 90 },
-            Level::Medium => Settings { image_dpi: 150, mono_dpi: 300, jpeg_quality: 75 },
-            Level::High => Settings { image_dpi: 72, mono_dpi: 300, jpeg_quality: 60 },
+            Level::Low => Settings { image_dpi: 300, mono_dpi: 600, jpeg_quality: 90, downsample_threshold: 1.5 },
+            Level::Medium => Settings { image_dpi: 150, mono_dpi: 300, jpeg_quality: 75, downsample_threshold: 1.5 },
+            Level::High => Settings { image_dpi: 72, mono_dpi: 300, jpeg_quality: 60, downsample_threshold: 1.5 },
         }
     }
 }
@@ -50,6 +55,10 @@ impl Level {
 pub struct Progress {
     pub page: u32,
     pub total: Option<u32>,
+    /// Which Ghostscript run this is (target-size mode runs several), from 1.
+    pub pass: u32,
+    /// The most runs this file can take.
+    pub passes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -61,6 +70,13 @@ pub enum Outcome {
     /// The result was not smaller, so nothing was written and the original stays as it is.
     #[serde(rename_all = "camelCase")]
     KeptOriginal { original: u64, attempted: u64 },
+    /// Target-size mode: the original is already at or under the target; nothing was written.
+    #[serde(rename_all = "camelCase")]
+    AlreadySmall { original: u64, target: u64 },
+    /// Target-size mode: even the strongest settings stayed above the target.
+    /// The smallest result was written to `output`.
+    #[serde(rename_all = "camelCase")]
+    TargetMissed { output: String, original: u64, compressed: u64, target: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -119,13 +135,33 @@ pub fn compress(
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
     let original = fs::metadata(input)?.len();
-    let tmp = temp_path(output);
-    let _cleanup = RemoveOnDrop(&tmp);
+    let tmp = TempFile::next_to(output);
+    let compressed = run_once(gs, input, &tmp.0, settings, cancel, |page, total| {
+        on_progress(Progress { page, total, pass: 1, passes: 1 })
+    })?;
+    if compressed >= original {
+        return Ok(Outcome::KeptOriginal { original, attempted: compressed });
+    }
+    tmp.persist(output)?;
+    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed })
+}
 
+/// One Ghostscript run from `input` into `out`. Returns the size of `out`.
+/// `on_page(page, total_pages)` is called for every page Ghostscript finishes.
+pub(crate) fn run_once(
+    gs: &Path,
+    input: &Path,
+    out: &Path,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    mut on_page: impl FnMut(u32, Option<u32>),
+) -> Result<u64, Error> {
+    let gs_in = paths::input(input)?;
+    let gs_out = paths::output(out)?;
     let mut cmd = Command::new(gs);
-    cmd.args(ghostscript::args(settings))
-        .stdin(Stdio::from(File::open(input)?))
-        .stdout(Stdio::from(File::create(&tmp)?))
+    cmd.args(ghostscript::args(settings, &gs_in.path, &gs_out.path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -135,15 +171,10 @@ pub fn compress(
     }
     let mut child = cmd.spawn()?;
 
+    // Progress goes to stdout, most errors to stderr; both feed one channel.
     let (tx, rx) = mpsc::channel();
-    let stderr = child.stderr.take().expect("stderr is piped");
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    forward_lines(child.stdout.take().expect("stdout is piped"), tx.clone());
+    forward_lines(child.stderr.take().expect("stderr is piped"), tx);
 
     let mut total = None;
     let mut pages_done = 0;
@@ -160,7 +191,7 @@ pub fn compress(
                     ghostscript::Line::Total(n) => total = Some(n),
                     ghostscript::Line::Page(page) => {
                         pages_done += 1;
-                        on_progress(Progress { page, total })
+                        on_page(page, total)
                     }
                     ghostscript::Line::Other => {
                         tail.push(line);
@@ -201,15 +232,28 @@ pub fn compress(
         return Err(Error::Ghostscript(last[start..].join("\n")));
     }
 
-    let compressed = fs::metadata(&tmp)?.len();
-    if compressed == 0 || !starts_with_pdf_header(&tmp)? {
+    drop(gs_in);
+    gs_out.finish()?;
+    let size = fs::metadata(out)?.len();
+    if size == 0 || !starts_with_pdf_header(out)? {
         return Err(Error::Ghostscript("Ghostscript produced no PDF".into()));
     }
-    if compressed >= original {
-        return Ok(Outcome::KeptOriginal { original, attempted: compressed });
-    }
-    fs::rename(&tmp, output)?;
-    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed })
+    Ok(size)
+}
+
+/// Sends each line of `stream` to `tx` from a background thread.
+fn forward_lines(stream: impl std::io::Read + Send + 'static, tx: mpsc::Sender<String>) {
+    std::thread::spawn(move || {
+        // Read raw lines: a message that is not valid UTF-8 must not end the stream.
+        let mut reader = BufReader::new(stream);
+        let mut buf = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            if tx.send(String::from_utf8_lossy(&buf).trim_end().to_owned()).is_err() {
+                break;
+            }
+            buf.clear();
+        }
+    });
 }
 
 /// Ghostscript's start-up lines, which say nothing about the error.
@@ -220,11 +264,29 @@ fn is_banner(line: &str) -> bool {
         || line.starts_with("see the file COPYING")
 }
 
-fn temp_path(output: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = output.parent().unwrap_or(Path::new("."));
-    dir.join(format!(".squeeza-{}-{n}.tmp", std::process::id()))
+/// A hidden file next to the final output, deleted on drop unless persisted.
+/// Being in the same folder makes the final move a cheap rename.
+pub(crate) struct TempFile(pub PathBuf);
+
+impl TempFile {
+    pub fn next_to(output: &Path) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = output.parent().unwrap_or(Path::new("."));
+        TempFile(dir.join(format!(".squeeza-{}-{n}.tmp", std::process::id())))
+    }
+
+    /// Moves the file to `dest`, replacing what is there.
+    pub fn persist(self, dest: &Path) -> std::io::Result<()> {
+        fs::rename(&self.0, dest)
+        // `self` drops here; removing the old path then finds nothing, which is fine.
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn starts_with_pdf_header(p: &Path) -> std::io::Result<bool> {
@@ -234,20 +296,12 @@ fn starts_with_pdf_header(p: &Path) -> std::io::Result<bool> {
     Ok(&buf[..n] == b"%PDF-")
 }
 
-struct RemoveOnDrop<'a>(&'a Path);
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0);
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A test folder; tests that need Ghostscript skip themselves when it is missing.
-    fn setup(name: &str) -> Option<(PathBuf, PathBuf)> {
+    pub(crate) fn setup(name: &str) -> Option<(PathBuf, PathBuf)> {
         let Some(gs) = ghostscript::locate() else {
             eprintln!("Ghostscript not found, skipping {name}");
             return None;
@@ -259,7 +313,7 @@ mod tests {
     }
 
     /// Two pages: vector text, then a noisy 600x800 px colour image drawn at 300 dpi.
-    const MIXED_PS: &str = "%!PS
+    pub(crate) const MIXED_PS: &str = "%!PS
 /Helvetica findfont 20 scalefont setfont 72 720 moveto (Squeeza test - digital page) show showpage
 /w 600 def /h 800 def /row w 3 mul string def
 gsave 72 72 translate 144 192 scale
@@ -267,7 +321,7 @@ w h 8 [w 0 0 h neg 0 h] { 0 1 w 3 mul 1 sub { row exch rand -16 bitshift 63 and 
 false 3 colorimage grestore showpage
 ";
 
-    fn make_pdf(gs: &Path, dir: &Path, name: &str, ps: &str, extra: &[&str]) -> PathBuf {
+    pub(crate) fn make_pdf(gs: &Path, dir: &Path, name: &str, ps: &str, extra: &[&str]) -> PathBuf {
         let ps_path = dir.join("in.ps");
         fs::write(&ps_path, ps).unwrap();
         let out = dir.join("made.pdf");
@@ -286,7 +340,7 @@ false 3 colorimage grestore showpage
         named
     }
 
-    fn no_temp_files_left(dir: &Path) -> bool {
+    pub(crate) fn no_temp_files_left(dir: &Path) -> bool {
         fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp"))
     }
 
@@ -301,7 +355,7 @@ false 3 colorimage grestore showpage
         let Outcome::Compressed { original, compressed, .. } = outcome else { panic!("{outcome:?}") };
         assert!(compressed * 3 < original, "{original} -> {compressed}");
         assert!(starts_with_pdf_header(&output).unwrap());
-        assert_eq!(seen.last(), Some(&Progress { page: 2, total: Some(2) }));
+        assert_eq!(seen.last(), Some(&Progress { page: 2, total: Some(2), pass: 1, passes: 1 }));
         assert!(no_temp_files_left(&d));
     }
 

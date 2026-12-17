@@ -9,41 +9,64 @@
   type FileKind = "pdf" | "notPdf" | "unreadable";
   type FileEntry = { path: string; name: string; size: number; kind: FileKind };
   type Level = "low" | "medium" | "high";
+  /// What the footer picker offers: a preset, or "no bigger than N MB".
+  type Choice = Level | "target";
+  type Mode = { kind: "level"; level: Level } | { kind: "target"; bytes: number };
   type Outcome =
     | { kind: "compressed"; output: string; original: number; compressed: number }
-    | { kind: "keptOriginal"; original: number; attempted: number };
+    | { kind: "keptOriginal"; original: number; attempted: number }
+    | { kind: "alreadySmall"; original: number; target: number }
+    | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number };
   type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
   type Job =
     | { state: "idle" }
     | { state: "queued" }
-    | { state: "running"; page: number; total: number | null }
+    | { state: "running"; page: number; total: number | null; pass: number }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
   type Row = FileEntry & { selected: boolean; job: Job };
+
+  const MB = 1024 * 1024;
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
   let showSettings = $state(false);
   let recursive = $state(localStorage.getItem("recursive") === "true");
-  let level = $state<Level>((localStorage.getItem("level") as Level) ?? "medium");
+  let choice = $state<Choice>((localStorage.getItem("choice") as Choice) ?? "medium");
+  let targetMb = $state(Number(localStorage.getItem("targetMb")) || 5);
   let running = $state(false);
   let stopRequested = false;
   let gsPath = $state<string | null | undefined>(undefined);
 
   $effect(() => localStorage.setItem("recursive", String(recursive)));
-  $effect(() => localStorage.setItem("level", level));
+  $effect(() => localStorage.setItem("choice", choice));
+  $effect(() => localStorage.setItem("targetMb", String(targetMb)));
+
+  const targetValid = $derived(Number.isFinite(targetMb) && targetMb >= 0.05);
+  const mode = $derived<Mode>(
+    choice === "target" ? { kind: "target", bytes: Math.round(targetMb * MB) } : { kind: "level", level: choice },
+  );
+
+  /// The file Squeeza wrote for this outcome, if any.
+  function written(o: Outcome): { output: string; original: number; compressed: number } | null {
+    return o.kind === "compressed" || o.kind === "targetMissed" ? o : null;
+  }
 
   const selected = $derived(rows.filter((r) => r.selected && r.kind === "pdf"));
   const todo = $derived(selected.filter((r) => r.job.state === "idle" || r.job.state === "failed"));
   const selectedBytes = $derived(selected.reduce((n, r) => n + r.size, 0));
   const saved = $derived(
-    rows.reduce((n, r) => (r.job.state === "done" && r.job.outcome.kind === "compressed" ? n + r.job.outcome.original - r.job.outcome.compressed : n), 0),
+    rows.reduce((n, r) => {
+      const w = r.job.state === "done" ? written(r.job.outcome) : null;
+      return w ? n + w.original - w.compressed : n;
+    }, 0),
   );
 
   async function start() {
     running = true;
     stopRequested = false;
     const batch = todo.map((r) => r.path);
+    const runMode = mode; // settings changed mid-run apply to the next batch
     for (const r of rows) if (batch.includes(r.path)) r.job = { state: "queued" };
     for (const path of batch) {
       const row = rows.find((r) => r.path === path);
@@ -52,9 +75,9 @@
         row.job = { state: "idle" };
         continue;
       }
-      row.job = { state: "running", page: 0, total: null };
+      row.job = { state: "running", page: 0, total: null, pass: 1 };
       try {
-        const outcome = await invoke<Outcome>("compress_file", { path, level });
+        const outcome = await invoke<Outcome>("compress_file", { path, mode: runMode });
         row.job = { state: "done", outcome };
       } catch (e) {
         const error = e as EngineError;
@@ -118,9 +141,11 @@
 
   onMount(() => {
     invoke<string | null>("ghostscript_path").then((p) => (gsPath = p));
-    const unlistenProgress = listen<{ path: string; page: number; total: number | null }>("compress-progress", (e) => {
-      const row = rows.find((r) => r.path === e.payload.path);
-      if (row && row.job.state === "running") row.job = { state: "running", page: e.payload.page, total: e.payload.total };
+    type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number };
+    const unlistenProgress = listen<ProgressEvent>("compress-progress", (e) => {
+      const { path, page, total, pass } = e.payload;
+      const row = rows.find((r) => r.path === path);
+      if (row && row.job.state === "running") row.job = { state: "running", page, total, pass };
     });
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       const p = event.payload;
@@ -165,6 +190,7 @@
   {#if rows.length}
     <ul class="list">
       {#each rows as row (row.path)}
+        {@const result = row.job.state === "done" ? written(row.job.outcome) : null}
         <li class:muted={row.kind !== "pdf"}>
           <input
             type="checkbox"
@@ -174,8 +200,8 @@
           />
           <span class="name" title={row.path}>{row.name}</span>
           <span class="size">
-            {#if row.job.state === "done" && row.job.outcome.kind === "compressed"}
-              {formatSize(row.job.outcome.original)} → {formatSize(row.job.outcome.compressed)}
+            {#if result}
+              {formatSize(result.original)} → {formatSize(result.compressed)}
             {:else}
               {formatSize(row.size)}
             {/if}
@@ -186,12 +212,25 @@
             <span class="status">รอคิว</span>
           {:else if row.job.state === "running"}
             <span class="status">
+              {#if row.job.pass > 1}รอบ {row.job.pass}{/if}
               <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
             </span>
-          {:else if row.job.state === "done" && row.job.outcome.kind === "compressed"}
-            <button class="status ok link" title="แสดงไฟล์ในโฟลเดอร์" onclick={() => row.job.state === "done" && row.job.outcome.kind === "compressed" && revealItemInDir(row.job.outcome.output)}>
-              {percent(row.job.outcome.original, row.job.outcome.compressed)} ✓
+          {:else if row.job.state === "done" && result}
+            {@const missed = row.job.outcome.kind === "targetMissed"}
+            <button
+              class="status link"
+              class:ok={!missed}
+              class:warn={missed}
+              title={missed
+                ? `บีบไม่ถึง ${formatSize(mode.kind === "target" ? mode.bytes : 0)} ได้เล็กสุดเท่านี้ · คลิกเพื่อแสดงไฟล์ในโฟลเดอร์`
+                : "แสดงไฟล์ในโฟลเดอร์"}
+              onclick={() => revealItemInDir(result.output)}
+            >
+              {percent(result.original, result.compressed)}
+              {missed ? "⚠" : "✓"}
             </button>
+          {:else if row.job.state === "done" && row.job.outcome.kind === "alreadySmall"}
+            <span class="status" title="ไฟล์เล็กกว่าขนาดที่กำหนดอยู่แล้ว จึงไม่ได้บีบ">เล็กพออยู่แล้ว</span>
           {:else if row.job.state === "done"}
             <span class="status" title="ผลลัพธ์ไม่เล็กกว่าต้นฉบับ จึงเก็บไฟล์เดิมไว้">บีบเพิ่มไม่ได้</span>
           {:else if row.job.state === "failed"}
@@ -216,12 +255,21 @@
         <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
       {:else}
         <button class="ghost" onclick={() => (rows = [])}>ล้างรายการ</button>
-        <select bind:value={level} aria-label="ระดับการบีบอัด">
-          <option value="low">บีบน้อย (คุณภาพสูง)</option>
-          <option value="medium">บีบกลาง</option>
-          <option value="high">บีบมาก (ไฟล์เล็กสุด)</option>
-        </select>
-        <button class="primary" disabled={todo.length === 0 || !gsPath} onclick={start}>
+        <div class="mode">
+          <select bind:value={choice} aria-label="ระดับการบีบอัด">
+            <option value="low">บีบน้อย (คุณภาพสูง)</option>
+            <option value="medium">บีบกลาง</option>
+            <option value="high">บีบมาก (ไฟล์เล็กสุด)</option>
+            <option value="target">ไม่เกินขนาดที่กำหนด</option>
+          </select>
+          {#if choice === "target"}
+            <label class="target" class:invalid={!targetValid}>
+              <input type="number" min="0.05" step="0.5" bind:value={targetMb} aria-label="ขนาดเป้าหมาย (MB)" />
+              MB
+            </label>
+          {/if}
+        </div>
+        <button class="primary" disabled={todo.length === 0 || !gsPath || (choice === "target" && !targetValid)} onclick={start}>
           เริ่มบีบอัด ({todo.length} ไฟล์)
         </button>
       {/if}
@@ -411,6 +459,30 @@
     border-radius: 8px;
     padding: 7px 8px;
   }
+  .mode {
+    flex: 1;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .target {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+  }
+  .target input {
+    width: 64px;
+    font: inherit;
+    color: var(--fg);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 8px;
+  }
+  .target.invalid input {
+    border-color: var(--warn);
+  }
   .banner {
     margin: 0;
     padding: 8px 12px;
@@ -421,11 +493,13 @@
   }
   footer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
   }
+  /* Its own line above the buttons. */
   .summary {
-    flex: 1;
+    flex-basis: 100%;
     color: var(--muted);
     font-size: 12px;
   }

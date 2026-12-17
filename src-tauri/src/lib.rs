@@ -2,7 +2,7 @@ mod engine;
 mod files;
 
 use engine::{Error, Level, Outcome, Progress};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,16 @@ use tauri::{AppHandle, Emitter, State};
 /// Cancel flags for files being compressed right now, keyed by input path.
 #[derive(Default)]
 struct Jobs(Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+/// How hard to compress, as chosen in the UI.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Mode {
+    /// A quality preset.
+    Level { level: Level },
+    /// As close under this many bytes as possible.
+    Target { bytes: u64 },
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +50,7 @@ async fn compress_file(
     app: AppHandle,
     jobs: State<'_, Jobs>,
     path: String,
-    level: Level,
+    mode: Mode,
 ) -> Result<Outcome, Error> {
     let gs = engine::ghostscript::locate().ok_or(Error::GhostscriptNotFound)?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -50,9 +60,15 @@ async fn compress_file(
     let output = engine::output_path(&input, "_compressed");
     let event_path = path.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        engine::compress(&gs, &input, &output, &level.settings(), &cancel, |progress| {
+        let report = |progress| {
             let _ = app.emit("compress-progress", ProgressEvent { path: event_path.clone(), progress });
-        })
+        };
+        match mode {
+            Mode::Level { level } => engine::compress(&gs, &input, &output, &level.settings(), &cancel, report),
+            Mode::Target { bytes } => {
+                engine::target::compress_to_target(&gs, &input, &output, bytes, &cancel, report)
+            }
+        }
     })
     .await
     .unwrap_or_else(|e| Err(Error::Io(e.to_string())));

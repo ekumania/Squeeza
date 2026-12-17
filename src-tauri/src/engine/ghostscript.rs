@@ -74,11 +74,9 @@ pub fn qfactor(quality: u8) -> f32 {
     (scale / 100.0).max(0.01)
 }
 
-/// Arguments for one run. The PDF is read from stdin and written to stdout:
-/// Ghostscript on Windows cannot open file names outside the ANSI code page
-/// (Thai names fail), so Squeeza opens the files itself and pipes them.
-/// Ghostscript's own messages ("Page 3") are sent to stderr.
-pub fn args(s: &Settings) -> Vec<String> {
+/// Arguments for one run from `input` to `output`, both paths Ghostscript can open
+/// (see `paths`).
+pub fn args(s: &Settings, input: &Path, output: &Path) -> Vec<String> {
     let q = qfactor(s.jpeg_quality);
     let dict = |samples: &str| format!("<< /QFactor {q:.2} /Blend 1 /HSamples {samples} /VSamples {samples} >>");
     let color = dict("[2 1 1 2]");
@@ -88,7 +86,6 @@ pub fn args(s: &Settings) -> Vec<String> {
         "-dBATCH",
         "-dNOPAUSE",
         "-sDEVICE=pdfwrite",
-        "-sstdout=%stderr",
         "-dCompatibilityLevel=1.5",
         "-dPDFSETTINGS=/ebook",
         "-dDetectDuplicateImages=true",
@@ -109,9 +106,6 @@ pub fn args(s: &Settings) -> Vec<String> {
         "-dGrayImageDownsampleType=/Bicubic",
         // Black-and-white scans: plain subsampling keeps text edges crisp.
         "-dMonoImageDownsampleType=/Subsample",
-        "-dColorImageDownsampleThreshold=1.5",
-        "-dGrayImageDownsampleThreshold=1.5",
-        "-dMonoImageDownsampleThreshold=1.5",
     ]
     .into_iter()
     .map(String::from)
@@ -119,13 +113,17 @@ pub fn args(s: &Settings) -> Vec<String> {
     a.push(format!("-dColorImageResolution={}", s.image_dpi));
     a.push(format!("-dGrayImageResolution={}", s.image_dpi));
     a.push(format!("-dMonoImageResolution={}", s.mono_dpi));
-    a.push("-sOutputFile=-".into());
+    // Images are only scaled down when they are this many times sharper than the target DPI.
+    for kind in ["Color", "Gray", "Mono"] {
+        a.push(format!("-d{kind}ImageDownsampleThreshold={:.2}", s.downsample_threshold));
+    }
+    a.push(format!("-sOutputFile={}", super::paths::escape_output(output)));
     a.push("-c".into());
     a.push(format!(
         "<< /ColorImageDict {color} /ColorACSImageDict {color} /GrayImageDict {gray} /GrayACSImageDict {gray} >> setdistillerparams"
     ));
     a.push("-f".into());
-    a.push("-".into());
+    a.push(input.to_string_lossy().into_owned());
     a
 }
 
