@@ -5,6 +5,8 @@
 //! Big files are sampled: a few pages from the scanned group and a few from the
 //! digital group are compressed, and each group's shrink ratio is applied to all
 //! of that group's bytes (see `analyze` for how bytes are assigned to pages).
+//! The bytes every compressed file carries once (structure, fonts) are taken
+//! out of each sample first and added once to the total.
 
 use super::analyze::{analyze, analyze_doc, spread, Analysis};
 use super::{run_once, Error, Settings, TempFile};
@@ -161,7 +163,7 @@ fn run(
 ) -> Result<Run, Error> {
     match analysis {
         Some(a) if a.pages > limits.full_run_max_pages && original > limits.full_run_max_bytes => {
-            let (estimated, biggest) = sampled_estimate(gs, input, settings, cancel, a, original, limits)?;
+            let (estimated, biggest) = sampled_estimate(gs, input, settings, cancel, a, limits)?;
             Ok(Run { estimated, exact: false, overhead: None, biggest_page: Some(biggest) })
         }
         _ => {
@@ -185,16 +187,8 @@ fn sampled_estimate(
     settings: &Settings,
     cancel: &AtomicBool,
     a: &Analysis,
-    original: u64,
     limits: Limits,
 ) -> Result<(u64, u64), Error> {
-    // Shared bytes (fonts, structure) are spread evenly over the pages, on both
-    // the input side and the sample side, so they shrink at the group's ratio.
-    let shared_per_page = a.shared_bytes(original) as f64 / a.pages.max(1) as f64;
-    let bytes_of = |pages: &[u32]| -> f64 {
-        pages.iter().map(|p| a.page_bytes[*p as usize - 1] as f64 + shared_per_page).sum()
-    };
-
     // Three groups that shrink differently: digital pages; scans sharp enough for
     // Ghostscript to scale down (more than `threshold` times the target DPI, its own
     // rule); and scans it only re-encodes.
@@ -210,29 +204,50 @@ fn sampled_estimate(
         groups[group].push(p);
     }
 
-    let mut estimated = 0.0;
+    // Spread each group's sample over the group sorted by page size, not by
+    // position: pages of different sizes often differ in resolution, and
+    // Ghostscript only scales down images well above the target DPI, so they
+    // shrink differently. Each sample page is compressed into a file of its own.
+    let groups: Vec<Vec<u32>> = groups
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .map(|mut g| {
+            g.sort_by_key(|p| a.page_bytes[*p as usize - 1]);
+            g
+        })
+        .collect();
+    let mut samples: Vec<(usize, u32, Sample)> = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        for page in spread(group, limits.sample_pages_per_group) {
+            samples.push((g, page, sample_run(gs, input, settings, &page.to_string(), cancel)?));
+        }
+    }
+
+    // Every sample file carries a whole file's fixed bytes, which the real output
+    // carries once: header, catalog, xref, and anything pages share. When pages
+    // compress to a few KB, that is most of a sample. Compressing two sample
+    // pages together tells how much: what they share is counted once there.
+    // Fonts are measured in each file instead, as only digital pages share them.
+    let fixed = fixed_bytes(gs, input, settings, cancel, &samples)?;
+    let fonts = samples.iter().map(|(_, _, s)| s.fonts).max().unwrap_or(0);
+
+    // Each page of a group takes the shrink ratio of its own bytes (not the
+    // file's shared bytes) of the sample page closest to it in size.
+    let own_bytes = |page: u32| a.page_bytes[page as usize - 1].max(1) as f64;
+    let mut estimated = (fixed + fonts) as f64;
     let mut biggest: f64 = 0.0;
-    for group in groups {
-        if group.is_empty() {
-            continue;
-        }
-        // Spread the sample over the group sorted by page size, not by position:
-        // pages of different sizes often differ in resolution, and Ghostscript only
-        // scales down images well above the target DPI, so they shrink differently.
-        // Each sample page is compressed on its own, and every page of the group
-        // takes the shrink ratio of the sample page closest to it in size.
-        let mut by_size = group;
-        by_size.sort_by_key(|p| a.page_bytes[*p as usize - 1]);
-        let sample = spread(&by_size, limits.sample_pages_per_group);
-        let mut ratios = Vec::with_capacity(sample.len());
-        for &page in &sample {
-            let out = run_to_scratch(gs, input, settings, Some(&page.to_string()), cancel)? as f64;
-            let rank = by_size.iter().position(|p| *p == page).unwrap_or(0);
-            ratios.push((rank, out / bytes_of(&[page]).max(1.0)));
-        }
-        for (rank, page) in by_size.iter().enumerate() {
+    for (g, group) in groups.iter().enumerate() {
+        let ratios: Vec<(usize, f64)> = samples
+            .iter()
+            .filter(|(sg, _, _)| *sg == g)
+            .map(|(_, page, s)| {
+                let rank = group.iter().position(|p| p == page).unwrap_or(0);
+                (rank, s.own(fixed) as f64 / own_bytes(*page))
+            })
+            .collect();
+        for (rank, page) in group.iter().enumerate() {
             let nearest = ratios.iter().min_by_key(|(r, _)| r.abs_diff(rank)).map_or(1.0, |(_, ratio)| *ratio);
-            let page_estimate = nearest * bytes_of(&[*page]);
+            let page_estimate = nearest * own_bytes(*page);
             estimated += page_estimate;
             biggest = biggest.max(page_estimate);
         }
@@ -240,8 +255,65 @@ fn sampled_estimate(
     Ok((estimated.round() as u64, biggest.round() as u64))
 }
 
+/// One sample: the size of a scratch file holding some pages, and the embedded
+/// font programs in it.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    size: u64,
+    fonts: u64,
+}
+
+impl Sample {
+    /// The sample's bytes besides its fonts.
+    fn bare(self) -> u64 {
+        self.size.saturating_sub(self.fonts)
+    }
+
+    /// The bytes of the sample's own pages, without the file's `fixed` bytes or fonts.
+    fn own(self, fixed: u64) -> u64 {
+        self.bare().saturating_sub(fixed)
+    }
+}
+
+fn sample_run(
+    gs: &Path,
+    input: &Path,
+    settings: &Settings,
+    page_list: &str,
+    cancel: &AtomicBool,
+) -> Result<Sample, Error> {
+    let (size, file) = scratch_run(gs, input, settings, Some(page_list), cancel)?;
+    let fonts = Document::load(&file.0).ok().and_then(|d| analyze_doc(&d)).map_or(0, |a| a.font_bytes);
+    Ok(Sample { size, fonts })
+}
+
+/// The bytes a compressed file carries once whatever its pages, fonts aside:
+/// a + b − (a and b together), from one more run on two samples. They are the
+/// smallest samples of two different groups when there are two groups, as
+/// pages of one kind may share more (a font's description, say) than all pages
+/// do; within a group, the two smallest. Small pages make a quick run.
+/// Never more than a sample holds, so no page comes out negative; 0 when there
+/// are not two samples to compare.
+fn fixed_bytes(
+    gs: &Path,
+    input: &Path,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    samples: &[(usize, u32, Sample)],
+) -> Result<u64, Error> {
+    let mut by_size: Vec<&(usize, u32, Sample)> = samples.iter().collect();
+    by_size.sort_by_key(|(_, _, s)| s.size);
+    let Some(&&(group_a, a, sample_a)) = by_size.first() else { return Ok(0) };
+    let other = by_size.iter().skip(1).find(|(g, _, _)| *g != group_a).or_else(|| by_size.get(1));
+    let Some(&&(_, b, sample_b)) = other else { return Ok(0) };
+    let both = sample_run(gs, input, settings, &format!("{},{}", a.min(b), a.max(b)), cancel)?;
+    let fixed = (sample_a.bare() + sample_b.bare()).saturating_sub(both.bare());
+    Ok(fixed.min(sample_a.bare()))
+}
+
 /// Compresses into a scratch file in the temp folder and returns its size.
 /// The temp folder is used because the input's folder may be read-only.
+#[cfg(test)]
 fn run_to_scratch(
     gs: &Path,
     input: &Path,
@@ -319,21 +391,27 @@ mod tests {
         let Some((gs, d)) = setup("estimate-sampled") else { return };
         let input = make_pdf(&gs, &d, "long.pdf", &long_mixed_ps(), &[]);
         let force_sampling = Limits { full_run_max_pages: 0, full_run_max_bytes: 0, sample_pages_per_group: 3 };
-        for level in [Level::Low, Level::Medium, Level::High] {
-            let settings = level.settings();
+        // The levels, and the 36 dpi settings target-size mode tries last, whose
+        // pages compress to a few KB each.
+        let strongest = crate::engine::target::settings_for(crate::engine::target::MIN_DPI);
+        let cases = [Level::Low, Level::Medium, Level::High]
+            .map(|level| (format!("{level:?}"), level.settings()))
+            .into_iter()
+            .chain([("36dpi".to_string(), strongest)]);
+        for (level, settings) in cases {
             let e = estimate_with(&gs, &input, &settings, &AtomicBool::new(false), force_sampling).unwrap();
             assert!(!e.exact);
             assert_eq!(e.pages, Some(24));
             assert_eq!(e.scanned_pages, Some(16));
-            let out = output_path(&input, &format!("_{level:?}"));
+            let out = output_path(&input, &format!("_{level}"));
             let real = match compress(&gs, &input, &out, &settings, &AtomicBool::new(false), |_| {}).unwrap() {
                 Outcome::Compressed { compressed, .. } => compressed,
                 Outcome::KeptOriginal { attempted, .. } => attempted,
                 other => panic!("{other:?}"),
             };
             let error = e.estimated as f64 / real as f64 - 1.0;
-            eprintln!("{level:?}: estimated {} real {real} ({:+.1}%)", e.estimated, error * 100.0);
-            assert!(error.abs() < 0.15, "{level:?}: estimated {} vs real {real}", e.estimated);
+            eprintln!("{level}: estimated {} real {real} ({:+.1}%)", e.estimated, error * 100.0);
+            assert!(error.abs() < 0.15, "{level}: estimated {} vs real {real}", e.estimated);
         }
     }
 
@@ -364,10 +442,11 @@ mod tests {
         let split_level = crate::engine::split::SPLIT_LEVEL.settings();
         let e = estimate_split_with(&gs, &input, &strongest, &split_level, &AtomicBool::new(false), limits).unwrap();
         let (split_estimated, overhead) = (e.split_estimated.unwrap(), e.split_overhead.unwrap());
-        // Targets come from the real strongest size: what is checked here is the part
-        // count, and the sampled estimate of tiny 36 dpi pages runs high.
+        // Targets come from the real strongest size, so they sit where they are meant to.
         let real_strongest = run_to_scratch(&gs, &input, &strongest, None, &AtomicBool::new(false)).unwrap();
         eprintln!("{name}: strongest estimated {} real {real_strongest}", e.estimated);
+        let error = e.estimated as f64 / real_strongest as f64 - 1.0;
+        assert!(error.abs() < 0.15, "strongest estimate {} vs real {real_strongest}", e.estimated);
         assert!(split_estimated > e.estimated, "{e:?}");
 
         let real_medium = run_to_scratch(&gs, &input, &split_level, None, &AtomicBool::new(false)).unwrap();
@@ -392,17 +471,7 @@ mod tests {
             );
             let made = real.len() as u64;
             assert!(real.iter().all(|p| !p.over), "{real:?}");
-            if e.exact {
-                assert!(guessed.abs_diff(made) <= 1, "guessed {guessed}, made {made}");
-            } else {
-                // Sampling tiny 36 dpi pages runs high (each sample carries a whole
-                // file's fixed bytes), so the count may too, but never low; with the
-                // real size in place of the sampled one, it is close.
-                let real_size = Estimate { estimated: real_strongest, split_estimated: Some(real_medium), ..e.clone() };
-                let from_real = expected_parts(&real_size, target).unwrap();
-                assert!(guessed >= made, "guessed {guessed}, made {made}");
-                assert!(from_real.abs_diff(made) <= 1, "from real sizes {from_real}, made {made}");
-            }
+            assert!(guessed.abs_diff(made) <= 1, "guessed {guessed}, made {made}");
         }
     }
 

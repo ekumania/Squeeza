@@ -34,11 +34,6 @@ pub struct Analysis {
 pub const BARE_PDF_BYTES: u64 = 2_000;
 
 impl Analysis {
-    /// File bytes not tied to any one page: fonts, shared images, structure.
-    pub fn shared_bytes(&self, file_size: u64) -> u64 {
-        file_size.saturating_sub(self.page_bytes.iter().sum())
-    }
-
     /// What every part of a split file carries besides its pages, at most.
     pub fn part_overhead(&self) -> u64 {
         self.font_bytes + BARE_PDF_BYTES
@@ -197,7 +192,7 @@ mod tests {
         assert!(!a.jbig2);
         assert!(a.page_bytes[1] > 100 * a.page_bytes[0], "{:?}", a.page_bytes);
         let size = std::fs::metadata(&input).unwrap().len();
-        assert!(a.shared_bytes(size) < size / 10);
+        assert!(size.saturating_sub(a.page_bytes.iter().sum()) < size / 10, "bytes not tied to a page");
     }
 
     #[test]
