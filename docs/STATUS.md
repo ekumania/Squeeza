@@ -220,7 +220,8 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 - [ ] **Windows ARM64**: ยังไม่มี build (Ghostscript ไม่มีตัว ARM64 อย่างเป็นทางการ)
   - เครื่อง ARM ใช้ตัว x64 หรือ x86 ผ่าน emulation ได้
 - [ ] **อัปเดตอัตโนมัติ** (Tauri updater)
-- [ ] **เลขเวอร์ชัน**: ยังเป็น 0.1.0 ควรตั้งเวอร์ชันแรกที่จะแจกจริง
+- [x] **เลขเวอร์ชัน**: 1.0.0 (ตั้งใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน)
+  - ชื่อ zip เอามาจาก `tauri.conf.json` และหน้าตั้งค่าแสดงเวอร์ชันด้วย `getVersion()` จากที่เดียวกัน
 
 ### เก็บกวาดเล็กๆ
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { getVersion } from "@tauri-apps/api/app";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -108,6 +109,8 @@
   /// Ghostscript picked by hand ("" = the one Squeeza finds by itself).
   let gsChosen = $state(localStorage.getItem("gsChosen") ?? "");
   let gsError = $state<string | null>(null);
+  /// Squeeza's own version, from tauri.conf.json.
+  let appVersion = $state("");
   /// Workers taking files off the queue right now.
   let active = 0;
   /// Files queued since the queue was last empty, for the "X/Y" in the footer.
@@ -493,6 +496,7 @@
 
   onMount(() => {
     useGhostscript(gsChosen);
+    getVersion().then((v) => (appVersion = v));
     type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number; splitting: boolean };
     const unlistenProgress = listen<ProgressEvent>("compress-progress", (e) => {
       const { path, page, total, pass, passes, splitting } = e.payload;
@@ -812,6 +816,8 @@
             {/if}
           </div>
         </section>
+
+        <p class="about">Squeeza {appVersion} · สัญญาอนุญาต AGPL-3.0</p>
       </div>
     </div>
   {/if}
@@ -958,6 +964,12 @@
   }
   .status.warn {
     color: var(--warn);
+  }
+  .about {
+    margin: 4px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
   }
   .password {
     display: flex;
