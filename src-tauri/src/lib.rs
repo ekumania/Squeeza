@@ -188,17 +188,14 @@ fn with_original(outcome: Outcome, size: u64) -> Outcome {
         Outcome::TargetMissed { output, compressed, target, repaired, .. } => {
             Outcome::TargetMissed { output, original: size, compressed, target, repaired }
         }
-        Outcome::Split { parts, target, pages_per_part, repaired, .. } => {
-            Outcome::Split { parts, original: size, target, pages_per_part, repaired }
-        }
+        Outcome::Split { parts, target, repaired, .. } => Outcome::Split { parts, original: size, target, repaired },
     }
 }
 
 /// Compresses one file, by default next to the original as `<name>_compressed.pdf`
 /// (or `<name>_compressed_part1.pdf`, … when it is split); `output` can change
-/// the folder and the suffix. `pages_per_part` cuts the result into parts of
-/// at most that many pages; `password` opens a protected file (the result has
-/// none). Sends `compress-progress` events while it runs.
+/// the folder and the suffix. `password` opens a protected file (the result
+/// has none). Sends `compress-progress` events while it runs.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn compress_file(
@@ -209,7 +206,6 @@ async fn compress_file(
     path: String,
     mode: Mode,
     output: Option<OutputOptions>,
-    pages_per_part: Option<u32>,
     password: Option<String>,
 ) -> Result<Outcome, Error> {
     let gs = choice.path()?;
@@ -240,15 +236,10 @@ async fn compress_file(
                 &out,
                 bytes,
                 &split_level.settings(),
-                pages_per_part,
                 &cancel,
                 report,
             ),
         }?;
-        let outcome = match pages_per_part {
-            Some(n) => engine::split::limit_pages(outcome, &input, &out, n, &cancel, report)?,
-            None => outcome,
-        };
         Ok(match copy {
             Some(_) => with_original(outcome, std::fs::metadata(&given)?.len()),
             None => outcome,

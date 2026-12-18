@@ -59,14 +59,12 @@ pub const SPLIT_LEVEL: Level = Level::Medium;
 /// The one exception is a page too big for a part even at `SPLIT_LEVEL` (sharp
 /// scans): then the file is also compressed at the strongest settings, and that
 /// version is used instead, whole if it fits the target, otherwise split.
-#[allow(clippy::too_many_arguments)]
 pub fn compress_to_target_or_split(
     gs: &Path,
     input: &Path,
     output: &Path,
     target: u64,
     split_settings: &Settings,
-    max_pages: Option<u32>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
@@ -111,10 +109,10 @@ pub fn compress_to_target_or_split(
     };
 
     // Last pass: split.
-    let parts = split_loaded(source, output, target, max_pages, cancel, |page, total| {
+    let parts = split_loaded(source, output, target, cancel, |page, total| {
         on_progress(Progress { page, total: Some(total), pass: passes, passes, splitting: true })
     })?;
-    Ok(Outcome::Split { parts, original, target: Some(target), pages_per_part: max_pages, repaired })
+    Ok(Outcome::Split { parts, original, target, repaired })
 }
 
 fn keep_whole(file: TempFile, output: &Path, original: u64, compressed: u64, repaired: bool) -> Result<Outcome, Error> {
@@ -122,40 +120,7 @@ fn keep_whole(file: TempFile, output: &Path, original: u64, compressed: u64, rep
     Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed, repaired })
 }
 
-/// Cuts what `outcome` left into parts of at most `max_pages` pages, when it
-/// has more: the compressed file (which is then removed), or, when the
-/// original was kept (not smaller, already small enough), the original itself,
-/// which stays. Parts are named after `output`. A split result is returned as it is.
-pub fn limit_pages(
-    outcome: Outcome,
-    input: &Path,
-    output: &Path,
-    max_pages: u32,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(Progress),
-) -> Result<Outcome, Error> {
-    let max_pages = max_pages.max(1);
-    let (source, original, target, repaired, remove) = match &outcome {
-        Outcome::Compressed { output, original, repaired, .. } => (PathBuf::from(output), *original, None, *repaired, true),
-        Outcome::TargetMissed { output, original, target, repaired, .. } => {
-            (PathBuf::from(output), *original, Some(*target), *repaired, true)
-        }
-        Outcome::KeptOriginal { original, .. } => (input.to_path_buf(), *original, None, false, false),
-        Outcome::AlreadySmall { original, target } => (input.to_path_buf(), *original, Some(*target), false, false),
-        Outcome::Split { .. } => return Ok(outcome),
-    };
-    let loaded = Loaded::open(&source)?;
-    if loaded.analysis.pages <= max_pages {
-        return Ok(outcome);
-    }
-    let parts = split_loaded(loaded, output, u64::MAX, Some(max_pages), cancel, |page, total| {
-        on_progress(Progress { page, total: Some(total), pass: 1, passes: 1, splitting: true })
-    })?;
-    if remove {
-        let _ = fs::remove_file(&source);
-    }
-    Ok(Outcome::Split { parts, original, target, pages_per_part: Some(max_pages), repaired })
-}
+
 /// Splits `source` into parts of at most `limit` bytes, named after `base`:
 /// `report_compressed.pdf` gives `report_compressed_part1.pdf`, `_part2`, …
 /// (or `_part1 (2).pdf`, … when any of those names is taken).
@@ -171,7 +136,7 @@ pub fn split(
     cancel: &AtomicBool,
     on_part: impl FnMut(u32, u32),
 ) -> Result<Vec<Part>, Error> {
-    split_loaded(Loaded::open(source)?, base, limit, None, cancel, on_part)
+    split_loaded(Loaded::open(source)?, base, limit, cancel, on_part)
 }
 
 /// Whether every page of the file fits in a part of `limit` bytes, with what each part carries besides.
@@ -197,13 +162,10 @@ impl Loaded {
     }
 }
 
-/// Splits `source` into parts of at most `limit` bytes (`u64::MAX` for no
-/// limit) and, with `max_pages`, at most that many pages.
 fn split_loaded(
     source: Loaded,
     base: &Path,
     limit: u64,
-    max_pages: Option<u32>,
     cancel: &AtomicBool,
     mut on_part: impl FnMut(u32, u32),
 ) -> Result<Vec<Part>, Error> {
@@ -223,10 +185,9 @@ fn split_loaded(
     // The last page of a part from `first` whose guessed size stays within the aim.
     let guess = |first: u32, overhead: u64| -> u32 {
         let budget = (limit as f64 * AIM) as u64;
-        let page_cap = max_pages.map_or(total, |m| (first + m.max(1) - 1).min(total));
         let mut size = overhead + page_bytes[first as usize - 1];
         let mut last = first;
-        while last < page_cap && size.saturating_add(page_bytes[last as usize]) <= budget {
+        while last < total && size + page_bytes[last as usize] <= budget {
             size += page_bytes[last as usize];
             last += 1;
         }
@@ -623,7 +584,7 @@ pub(crate) mod tests {
     /// Runs `compress_to_target_or_split`, noting each (pass, passes) reported.
     fn run_or_split(gs: &Path, input: &Path, output: &Path, target: u64) -> (Outcome, Vec<(u32, u32)>) {
         let mut passes = Vec::new();
-        let outcome = compress_to_target_or_split(gs, input, output, target, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |p| {
+        let outcome = compress_to_target_or_split(gs, input, output, target, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |p| {
             if passes.last() != Some(&(p.pass, p.passes)) {
                 passes.push((p.pass, p.passes));
             }
@@ -638,8 +599,8 @@ pub(crate) mod tests {
         let target = size_at(&gs, &d, &input, &SPLIT_LEVEL.settings()) / 3;
         let output = crate::engine::output_path(&input, "_compressed");
         let (outcome, passes) = run_or_split(&gs, &input, &output, target);
-        let Outcome::Split { parts, original, target: t, pages_per_part, .. } = outcome else { panic!("{outcome:?}") };
-        assert_eq!((original, t, pages_per_part), (fs::metadata(&input).unwrap().len(), Some(target), None));
+        let Outcome::Split { parts, original, target: t, .. } = outcome else { panic!("{outcome:?}") };
+        assert_eq!((original, t), (fs::metadata(&input).unwrap().len(), target));
         assert_eq!(passes, vec![(1, 2), (2, 2)], "one compression, then the split");
         assert!(parts.len() >= 3, "{parts:?}");
         assert!(covers_all_pages(&parts, 30), "{parts:?}");
@@ -699,7 +660,7 @@ pub(crate) mod tests {
     fn small_files_are_left_alone() {
         let Some((gs, d, input)) = book("or-split-small") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |_| {});
         assert!(matches!(outcome, Ok(Outcome::AlreadySmall { .. })), "{outcome:?}");
         assert!(no_temp_files_left(&d));
     }
@@ -708,7 +669,7 @@ pub(crate) mod tests {
     fn cancelling_compress_or_split_leaves_nothing_behind() {
         let Some((gs, d, input)) = book("or-split-cancel") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(true), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(true), |_| {});
         assert_eq!(outcome, Err(Error::Cancelled));
         assert!(fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("_compressed")));
         assert!(no_temp_files_left(&d));
@@ -722,63 +683,6 @@ pub(crate) mod tests {
         assert_eq!(result, Err(Error::Cancelled));
         let files: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(files.iter().all(|f| !f.to_string_lossy().contains("_part")), "{files:?}");
-        assert!(no_temp_files_left(&d));
-    }
-
-    #[test]
-    fn page_limits_hold_alongside_the_size_limit() {
-        let Some((gs, d, input)) = book("pages") else { return };
-        // Pages only: 30 pages in parts of 7 gives 7, 7, 7, 7, 2.
-        let base = d.join("book_compressed.pdf");
-        let parts = split_loaded(Loaded::open(&input).unwrap(), &base, u64::MAX, Some(7), &AtomicBool::new(false), |_, _| {})
-            .unwrap();
-        let sizes: Vec<u32> = parts.iter().map(|p| p.pages.1 - p.pages.0 + 1).collect();
-        assert_eq!(sizes, vec![7, 7, 7, 7, 2]);
-        assert!(covers_all_pages(&parts, 30));
-        for p in &parts {
-            assert!(opens_cleanly(&gs, Path::new(&p.output)));
-            fs::remove_file(&p.output).unwrap();
-        }
-
-        // Both: a size limit that alone would allow long parts still stops at 4 pages.
-        let parts = split_loaded(Loaded::open(&input).unwrap(), &base, 50_000_000, Some(4), &AtomicBool::new(false), |_, _| {})
-            .unwrap();
-        assert!(parts.iter().all(|p| p.pages.1 - p.pages.0 < 4), "{parts:?}");
-        assert!(covers_all_pages(&parts, 30));
-        assert!(no_temp_files_left(&d));
-    }
-
-    #[test]
-    fn page_limits_apply_to_any_result() {
-        let Some((gs, d, input)) = book("limit-pages") else { return };
-        let original = fs::metadata(&input).unwrap().len();
-        let output = d.join("book_compressed.pdf");
-        let cancel = AtomicBool::new(false);
-
-        // A compressed file is cut up, and the whole one removed.
-        let outcome = crate::engine::compress(&gs, &input, &output, &SPLIT_LEVEL.settings(), &cancel, |_| {}).unwrap();
-        assert!(matches!(outcome, Outcome::Compressed { .. }), "{outcome:?}");
-        let limited = limit_pages(outcome, &input, &output, 10, &cancel, |_| {}).unwrap();
-        let Outcome::Split { parts, pages_per_part, target, .. } = limited else { panic!("{limited:?}") };
-        assert_eq!((parts.len(), pages_per_part, target), (3, Some(10), None));
-        assert!(!output.exists());
-        for p in &parts {
-            fs::remove_file(&p.output).unwrap();
-        }
-
-        // A kept original is cut up from the original, which stays.
-        let kept = Outcome::KeptOriginal { original, attempted: original + 1 };
-        let limited = limit_pages(kept, &input, &output, 20, &cancel, |_| {}).unwrap();
-        let Outcome::Split { parts, .. } = limited else { panic!("{limited:?}") };
-        assert_eq!(parts.len(), 2);
-        assert!(input.is_file());
-        for p in &parts {
-            fs::remove_file(&p.output).unwrap();
-        }
-
-        // Few enough pages: nothing changes.
-        let small = Outcome::AlreadySmall { original, target: original * 2 };
-        assert_eq!(limit_pages(small.clone(), &input, &output, 30, &cancel, |_| {}).unwrap(), small);
         assert!(no_temp_files_left(&d));
     }
 

@@ -26,14 +26,7 @@
     | { kind: "keptOriginal"; original: number; attempted: number }
     | { kind: "alreadySmall"; original: number; target: number }
     | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number; repaired: boolean }
-    | {
-        kind: "split";
-        parts: Part[];
-        original: number;
-        target: number | null;
-        pagesPerPart: number | null;
-        repaired: boolean;
-      };
+    | { kind: "split"; parts: Part[]; original: number; target: number; repaired: boolean };
   type EngineError = {
     kind:
       | "ghostscriptNotFound"
@@ -48,7 +41,7 @@
   };
   type Job =
     | { state: "idle" }
-    | { state: "queued"; mode: Mode; output: Output; pagesPerPart: number | null }
+    | { state: "queued"; mode: Mode; output: Output }
     | { state: "running"; page: number; total: number | null; pass: number; passes: number; splitting: boolean }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
@@ -109,9 +102,6 @@
   let suffix = $state(localStorage.getItem("suffix") ?? DEFAULT_SUFFIX);
   /// How many files are compressed at once.
   let workers = $state(stored("workers", DEFAULT_WORKERS));
-  /// Cut every result into files of at most `pagesPerPart` pages.
-  let pageLimit = $state(localStorage.getItem("pageLimit") === "true");
-  let pagesPerPart = $state(stored("pagesPerPart", 50));
   /// The row asking for a password right now, and what is typed so far.
   let askingPassword = $state<string | null>(null);
   let passwordInput = $state("");
@@ -135,8 +125,6 @@
   $effect(() => localStorage.setItem("outputFolder", outputFolder));
   $effect(() => localStorage.setItem("suffix", suffix));
   $effect(() => localStorage.setItem("workers", String(workers)));
-  $effect(() => localStorage.setItem("pageLimit", String(pageLimit)));
-  $effect(() => localStorage.setItem("pagesPerPart", String(pagesPerPart)));
   $effect(() => localStorage.setItem("gsChosen", gsChosen));
 
   const targetValid = $derived(Number.isFinite(targetMb) && targetMb >= 0.05);
@@ -145,9 +133,6 @@
       Number.isInteger(customQuality) && customQuality >= 10 && customQuality <= 100,
   );
   const workersValid = $derived(Number.isInteger(workers) && workers >= 1 && workers <= MAX_WORKERS);
-  const pagesValid = $derived(Number.isInteger(pagesPerPart) && pagesPerPart >= 1 && pagesPerPart <= 100000);
-  /// The page limit as the engine gets it: null for none.
-  const pageCap = $derived(pageLimit && pagesValid ? pagesPerPart : null);
   /// The suffix as the engine will use it (`clean_suffix` in Rust).
   const cleanSuffix = $derived(suffix.replace(/[\/\\:*?"<>|\u0000-\u001f]/g, "").replace(/[. ]+$/, ""));
   /// Without a folder of its own, an empty suffix would only give "name (2).pdf" next to the original.
@@ -163,9 +148,7 @@
           ? "ค่าที่กำหนดเองไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
           : !outputValid
             ? "ต้องมีคำต่อท้ายชื่อไฟล์ เมื่อบันทึกไว้ข้างไฟล์ต้นฉบับ (ดูในหน้าตั้งค่า)"
-            : pageLimit && !pagesValid
-              ? "จำนวนหน้าต่อไฟล์ไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
-              : null,
+            : null,
   );
   const mode = $derived<Mode>(
     choice === "target"
@@ -277,8 +260,6 @@
       v.jbig2 ? "ภาพขาวดำในไฟล์บีบแบบ JBIG2 มาแล้ว อาจลดได้น้อย" : null,
       v.exact ? null : "ประมาณจากการบีบตัวอย่างบางหน้า",
     ].filter(Boolean);
-    const byPages = pageCap !== null && v.pages !== null && v.pages > pageCap ? Math.ceil(v.pages / pageCap) : 0;
-    if (byPages) notes.unshift(`แบ่งเป็นไฟล์ละไม่เกิน ${pageCap} หน้า (~${byPages} ไฟล์)`);
     const title = notes.join("\n");
     const about = v.exact ? "" : "~";
     if (mode.kind === "target") {
@@ -298,9 +279,8 @@
       if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
       return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
     }
-    const cut = byPages ? ` ✂${byPages}` : "";
-    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: `ลดได้น้อย${cut}`, tone: "muted", title };
-    return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}${cut}`, title };
+    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
+    return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}`, title };
   }
 
   /// The file Squeeza wrote for this outcome (the first part, for a split), if any.
@@ -317,11 +297,7 @@
       const pages = p.pages[0] === p.pages[1] ? `หน้า ${p.pages[0]}` : `หน้า ${p.pages[0]}–${p.pages[1]}`;
       return `ไฟล์ที่ ${i + 1}: ${pages} · ${formatSize(p.size)}${p.over ? " ⚠ หน้าเดียวก็เกินขนาด" : ""}`;
     });
-    const why = [
-      o.target !== null ? `ไฟล์ละไม่เกิน ${formatSize(o.target)}` : null,
-      o.pagesPerPart !== null ? `ไฟล์ละไม่เกิน ${o.pagesPerPart} หน้า` : null,
-    ].filter(Boolean);
-    return [`แบ่ง${why.join(" และ")}`, ...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
+    return [`แบ่งเป็นไฟล์ละไม่เกิน ${formatSize(o.target)}`, ...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
   }
 
   const REPAIRED = "⚠ ไฟล์ต้นฉบับเสียบางส่วน Ghostscript ซ่อมเท่าที่ทำได้ ควรเปิดดูว่าเนื้อหาครบ";
@@ -385,10 +361,9 @@
   function start() {
     const runMode = mode;
     const runOutput = output;
-    const runPages = pageCap;
     if (!running) batch = [];
     for (const r of todo) {
-      r.job = { state: "queued", mode: runMode, output: runOutput, pagesPerPart: runPages };
+      r.job = { state: "queued", mode: runMode, output: runOutput };
       if (!batch.includes(r.path)) batch.push(r.path);
     }
     const limit = workersValid ? workers : DEFAULT_WORKERS;
@@ -407,11 +382,11 @@
       const row = rows.find((r) => r.job.state === "queued");
       if (!row || row.job.state !== "queued") return;
       const { path, password } = row;
-      const { mode: runMode, output: runOutput, pagesPerPart: runPages } = row.job;
+      const { mode: runMode, output: runOutput } = row.job;
       row.job = { state: "running", page: 0, total: null, pass: 1, passes: 1, splitting: false };
       let job: Job;
       try {
-        const args = { path, mode: runMode, output: runOutput, pagesPerPart: runPages, password: password ?? null };
+        const args = { path, mode: runMode, output: runOutput, password: password ?? null };
         job = { state: "done", outcome: await invoke<Outcome>("compress_file", args) };
       } catch (e) {
         const error = e as EngineError;
@@ -619,7 +594,7 @@
               class:ok={!bad}
               class:warn={bad}
               title={(o.repaired ? `${REPAIRED}\n` : "") +
-                (over > 0 && o.target !== null ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") +
+                (over > 0 ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") +
                 partsTitle(o)}
               onclick={() => revealItemInDir(result.output)}
             >
@@ -758,22 +733,6 @@
               <option value="high">บีบมาก (ได้ไฟล์น้อยลง)</option>
             </select>
           </label>
-        </section>
-
-        <section>
-          <h2>แบ่งตามจำนวนหน้า</h2>
-          <label class="setting">
-            <input type="checkbox" bind:checked={pageLimit} />
-            แบ่งไฟล์ที่มีหน้ามากเป็นหลายไฟล์
-          </label>
-          <label class="row" class:disabled={!pageLimit} class:invalid={pageLimit && !pagesValid}>
-            <span>ไฟล์ละไม่เกิน</span>
-            <input type="number" min="1" step="1" bind:value={pagesPerPart} disabled={!pageLimit} />
-            <span class="unit">หน้า</span>
-          </label>
-          <p class="note">
-            ใช้ได้กับทุกระดับการบีบ · ถ้าเลือก "ไม่เกินขนาดที่กำหนด" แบบแบ่งไฟล์ด้วย แต่ละไฟล์จะไม่เกินทั้งขนาดและจำนวนหน้า
-          </p>
         </section>
 
         <section>
