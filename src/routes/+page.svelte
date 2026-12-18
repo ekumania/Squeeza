@@ -846,7 +846,7 @@
           {#if gsError}<p class="note warn">{gsError}</p>{/if}
           <div class="setting">
             <button class="ghost small" onclick={pickGhostscript}>
-              เลือกไฟล์{isWindows ? " gswin64c.exe" : " gs"} เอง…
+              เลือกไฟล์{isWindows ? " gswin64c.exe / gswin32c.exe" : " gs"} เอง…
             </button>
             {#if gsChosen}
               <button class="ghost small" onclick={() => useGhostscript("")}>ใช้ตัวที่หาเจอเอง</button>

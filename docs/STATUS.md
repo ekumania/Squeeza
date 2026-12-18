@@ -200,8 +200,13 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 - ลองแล้ว (x64): แตก zip ไปไว้ในโฟลเดอร์ชื่อไทย เปิดแอปได้ หน้าตั้งค่าแสดง Ghostscript จาก `gs\` ข้าง exe
   ประเมินและบีบไฟล์ได้ zip ใหญ่ 15.9 MB
   - ยังไม่ได้ลองบนเครื่องที่ไม่มี Ghostscript และ Visual C++ runtime ติดตั้งอยู่
-  - ยังไม่ได้ build x86 บนเครื่องนี้ (ต้อง `rustup target add i686-pc-windows-msvc` ก่อน)
-- ค่าตั้งของแอปยังเก็บใน `%LOCALAPPDATA%\com.ekumania.squeeza` ไม่ได้อยู่ข้าง exe
+- x86 (32-bit): `rustup target add i686-pc-windows-msvc` แล้ว `pwsh scripts/build-portable.ps1 -Arch x86`
+  - Ghostscript 32-bit ได้จาก `fetch-ghostscript-windows.py x86` (ติดตั้ง 7-Zip ด้วย `winget install 7zip.7zip`
+    แล้วใส่ `C:\Program Files\7-Zip` ใน PATH)
+  - redistributable 32-bit ที่มากับ gs มี Windows Update package (KB2999226, UCRT ของ Windows เก่า) ไฟล์นับหมื่น
+    script จึงข้าม cab ที่มี `WSUSSCAN.cab` ไม่แตกต่อ (ก่อนแก้ แตกวนไปเรื่อยๆ ไม่จบ)
+  - ลองแล้ว: exe เป็น 32-bit จริง ใช้ `gs\` ของตัวเอง บีบและแบ่งไฟล์ 120 หน้าเป็น 3 ไฟล์ได้ zip ใหญ่ 15.1 MB
+  - ปุ่มเลือก Ghostscript เองเปลี่ยนข้อความเป็น `gswin64c.exe / gswin32c.exe`- ค่าตั้งของแอปยังเก็บใน `%LOCALAPPDATA%\com.ekumania.squeeza` ไม่ได้อยู่ข้าง exe
 ## ต้องทำต่อ
 
 ### การแจกจ่ายและ build

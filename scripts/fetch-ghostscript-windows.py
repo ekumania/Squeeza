@@ -82,11 +82,16 @@ def runtime_dlls(redist, arch, work):
     want, found = {n.lower() for n in arch["runtime"]}, {}
     queue = carve_cabinets(redist, work)
     while queue and want - found.keys():
-        archive = queue.pop()
+        archive = queue.pop(0)
         out = archive.with_suffix(archive.suffix + ".d")
         try:
             sevenzip(archive, out)
         except subprocess.CalledProcessError:
+            continue
+        # The 32-bit redistributable also carries Windows Update packages (the
+        # Universal C Runtime for old Windows), thousands of files deep and
+        # without the DLLs wanted here: never unpack those any further.
+        if (out / "WSUSSCAN.cab").exists():
             continue
         for f in out.rglob("*"):
             if not f.is_file():

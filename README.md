@@ -68,7 +68,7 @@ runtime from Windows' system folder instead of downloading anything.
 
 ```powershell
 python scripts/fetch-ghostscript-windows.py x64 --from-installed   # or without the flag, to download
-pwsh scripts/build-portable.ps1                                    # -Arch x86 for 32-bit
+pwsh scripts/build-portable.ps1                                    # -Arch x86 for 32-bit (after: rustup target add i686-pc-windows-msvc)
 ```
 
 This makes `dist/Squeeza-<version>-x64-portable/` (`Squeeza.exe`, the `gs`
