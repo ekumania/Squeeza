@@ -2,14 +2,16 @@
 
 Drop-in PDF compressor for Windows and macOS.
 
-Drop PDF files (or whole folders) onto the window, see how much each file is expected to shrink, then press **Start**. Compressed files are saved next to the originals as `name_compressed.pdf`; the originals are never changed.
+Drop PDF files (or whole folders) onto the window, see how much each file is expected to shrink, then press **Compress**. Compressed files are saved next to the originals as `name_compressed.pdf`; the originals are never changed.
 
-> **Status:** works on Windows (x64 and x86, tested on a real PC). macOS builds have not been made or tested yet. There are no published downloads yet: build an installer as described below. See [docs/STATUS.md](docs/STATUS.md) for what is done and what is next.
+**[⬇ Download the latest version for Windows](https://github.com/ekumania/Squeeza/releases/latest)**
+
+> **Status:** works on Windows (64-bit and 32-bit). A macOS version is planned but not built yet. See [docs/STATUS.md](docs/STATUS.md) for what is done and what is next.
 
 ## Features
 
 - Compress many PDFs at once, a few at a time in parallel, with a size estimate per file before you start
-- Quality presets: low, medium or high compression
+- Quality presets (light, medium or strong compression), or your own image resolution and JPEG quality
 - Target-size mode: "no file bigger than 5 MB". Squeeza finds the best quality that fits
 - Splitting: in target-size mode, a file that is still too big at medium compression is cut into parts (`name_compressed_part1.pdf`, `_part2`, …), each under the size limit
 - Handles PDFs that mix digital pages and scanned pages, and file names in Thai or any other language
@@ -17,16 +19,23 @@ Drop PDF files (or whole folders) onto the window, see how much each file is exp
 - English and Thai: switch with the EN / TH button next to Settings
 - Windows builds carry their own Ghostscript, so nothing else needs installing
 
-Planned: custom DPI and JPEG quality, more settings (output folder, quality when splitting), macOS builds, signed installers. See [docs/STATUS.md](docs/STATUS.md).
+- Opens password-protected PDFs (the password is used only to open the file) and repairs partly damaged ones where Ghostscript can
+- Settings: output folder, file name suffix, how many files to compress at once, quality of split files
+
+Planned: a macOS version, signed downloads. See [docs/STATUS.md](docs/STATUS.md).
 
 ## Install on Windows
 
-Squeeza needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally already have.
+Download from the [latest release](https://github.com/ekumania/Squeeza/releases/latest):
 
-- **64-bit Windows**: `Squeeza-<version>-x64-portable.zip` (or `Squeeza_<version>_x64-setup.exe`)
-- **32-bit Windows**: `Squeeza-<version>-x86-portable.zip` (or `Squeeza_<version>_x86-setup.exe`). These also run on 64-bit Windows.
+- **64-bit Windows** (almost every PC today): `Squeeza-<version>-x64-portable.zip`
+- **32-bit Windows**: `Squeeza-<version>-x86-portable.zip`. This one also runs on 64-bit Windows.
 
-For the portable zip, unzip it anywhere and run `Squeeza.exe`. Keep the `gs` folder next to it. The installers are not signed yet, so Windows SmartScreen may warn: choose **More info**, then **Run anyway**.
+Unzip it anywhere and run `Squeeza.exe`. Nothing needs installing: Ghostscript is in the `gs` folder, so keep that folder next to `Squeeza.exe`. To remove Squeeza, delete the folder.
+
+Squeeza needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally already have. The program is not signed yet, so Windows SmartScreen may warn the first time: choose **More info**, then **Run anyway**.
+
+Older versions are on the [releases page](https://github.com/ekumania/Squeeza/releases).
 
 ## Build from source
 

@@ -1,6 +1,10 @@
 # Squeeza: ทำอะไรไปแล้ว และต้องทำอะไรต่อ
 
-อัปเดตล่าสุด: 18 ธ.ค. 2026 (ขั้นที่ 6: ตัวแจกแบบ portable)
+อัปเดตล่าสุด: 18 ธ.ค. 2026 (ออก 1.1.0 บน GitHub Releases, repo เป็น public แล้ว)
+
+**สรุปสั้นๆ:** ตัว Windows เสร็จและแจกแล้ว (x64 และ x86, portable มี Ghostscript ในตัว)
+ภาษาอังกฤษ/ไทย ดาวน์โหลดได้ที่ <https://github.com/ekumania/Squeeza/releases/latest>
+งานใหญ่ถัดไปคือ **ทำแอปบน macOS** (ดู "ต้องทำต่อ")
 
 ไฟล์นี้รวม `plan-step-3.md` และ `todo.md` เดิมไว้ที่เดียว ใช้เป็นจุดเริ่มเมื่อจะทำต่อ
 ไม่ว่าจะเป็นเครื่องไหน หรือ session ใหม่ของ Claude Code
@@ -219,18 +223,65 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
   สลับตอนมีไฟล์ในรายการแล้วข้อความเปลี่ยนตาม หน้าตั้งค่าเปลี่ยนทั้งหน้า
 - ข้อความ error จาก Ghostscript (`detail`) ยังเป็นภาษาอังกฤษตามที่ Ghostscript ส่งมา
 
+### แจกบน GitHub Releases
+
+| เวอร์ชัน | commit | สิ่งที่มี |
+|---|---|---|
+| 1.0.0 | `b95df22` | ตัวแรกที่แจก (ส่ง zip ให้เพื่อนโดยตรง ไม่ได้ขึ้น Releases) |
+| 1.1.0 | `dabc48f` (tag `v1.1.0`) | ภาษาอังกฤษ/ไทย, Release แรกบน GitHub |
+
+- repo `ekumania/Squeeza` เปลี่ยนเป็น **public** แล้ว ใครก็โหลดได้ไม่ต้องล็อกอิน
+  GitHub แนบ Source code (zip/tar.gz) ให้เองทุก Release ตรงตามเงื่อนไข AGPL
+- ลิงก์ที่ชี้ตัวล่าสุดเสมอ: <https://github.com/ekumania/Squeeza/releases/latest> (README ใช้ลิงก์นี้)
+- วิธีออกเวอร์ชันใหม่ (ตอนนี้ทำมือ):
+  1. แก้เลขเวอร์ชันใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน
+  2. `pwsh scripts/build-portable.ps1` และ `-Arch x86`
+  3. commit, push แล้ว `git tag -a vX.Y.Z -m "Squeeza X.Y.Z"` และ `git push origin refs/tags/vX.Y.Z`
+  4. `gh release create vX.Y.Z dist\Squeeza-X.Y.Z-x64-portable.zip dist\Squeeza-X.Y.Z-x86-portable.zip --title "Squeeza X.Y.Z" --notes-file <ไฟล์> --verify-tag`
+
 ## ต้องทำต่อ
+
+### แอปบน macOS (งานถัดไป)
+
+ตอนนี้โค้ดเตรียมไว้บางส่วนแล้ว แต่ยังไม่เคย build หรือเปิดบน Mac จริงเลย
+
+มีอยู่แล้ว:
+- `engine::ghostscript::locate` หา `gs` ที่ `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` และ `PATH`
+- `engine::paths` ใช้ path ตรงๆ บน macOS (ปัญหาชื่อไฟล์ภาษาไทยมีแค่บน Windows)
+- ปุ่มเลือก Ghostscript เองในหน้าตั้งค่า แสดง `gs` แทน `gswin64c.exe` เมื่อไม่ใช่ Windows
+
+ต้องทำ:
+- [ ] **หาเครื่อง build**: Tauri build ตัว macOS จาก Windows ไม่ได้ ต้องใช้ Mac หรือ GitHub Actions (runner `macos-latest`)
+- [ ] **ลอง dev บน Mac ก่อน**: `brew install ghostscript` แล้ว `npm run tauri dev` ดูว่าทุกอย่างทำงาน
+  - `cargo test --lib` บน Mac (ตอนนี้วัดแค่บน Windows และ Linux)
+- [ ] **Ghostscript ในตัว**: Artifex ไม่มีตัวสำเร็จรูปสำหรับ macOS ทางเลือก:
+  - ก. ให้ผู้ใช้ติดตั้งเองด้วย Homebrew (ง่ายสุด แต่ผู้ใช้ทั่วไปทำยาก)
+  - ข. build Ghostscript จาก source แล้วใส่ไว้ใน `Squeeza.app/Contents/Resources/gs/` (แบบเดียวกับ `gs\` บน Windows)
+    ต้องเป็น universal (Apple Silicon + Intel) และไม่พึ่ง library ของ Homebrew
+  - แนะนำ ข. เพื่อให้เหมือนตัว Windows คือโหลดแล้วใช้ได้เลย
+  - แล้วเพิ่มที่หาใน `locate`: โฟลเดอร์ `Resources/gs` ใน .app ก่อนที่อื่น
+- [ ] **แพ็กเป็น .dmg**: `npm run tauri build -- --target universal-apple-darwin` (ได้ .app และ .dmg)
+  - ตั้ง `bundle.macOS` ใน `tauri.conf.json` (minimumSystemVersion, ใส่ gs เป็น resource)
+  - ไอคอน `icons/icon.icns` มีแล้วจากชุดที่ gen ไว้ ต้องเช็กว่าดูดีบน Dock
+- [ ] **Gatekeeper**: แอปที่ไม่ได้ sign + notarize ถูก macOS บล็อก เปิดตรงๆ ไม่ได้
+  - sign ต้องมี Apple Developer Program (99 USD/ปี)
+  - ถ้ายังไม่ sign: ผู้ใช้ต้องคลิกขวา → Open หรือ System Settings → Privacy & Security → Open Anyway
+    ต้องเขียนวิธีนี้ไว้ใน README และหน้า Release
+- [ ] **สิ่งที่ต้องลองบน Mac โดยเฉพาะ**:
+  - ลากไฟล์และโฟลเดอร์มาวาง, `revealItemInDir` เปิด Finder ถูกที่
+  - ชื่อไฟล์ภาษาไทย (macOS เก็บชื่อไฟล์แบบ Unicode NFD อาจทำให้ชื่อไฟล์ที่บีบแล้วหรือการเทียบชื่อเพี้ยน)
+  - ไฟล์ติดรหัสผ่าน, ไฟล์เสีย, แบ่งไฟล์, ยกเลิกกลางคัน (ฆ่า process ของ gs บน Unix)
+  - หน้าตาแอป: ฟอนต์ไทย, ปุ่ม EN / TH, ขนาดหน้าต่าง, Dark mode
+  - ที่เก็บค่าตั้ง (`~/Library/Application Support/com.ekumania.squeeza`)
+- [ ] **แนบ .dmg ใน Release** และแก้ README (ส่วน Install บน macOS) กับสถานะใน README
 
 ### การแจกจ่ายและ build
 
-- [ ] **macOS**:
-  - ยังไม่เคย build หรือลองบน Mac
-  - ยังไม่ได้รวม Ghostscript ใน build ของ macOS ตอนนี้หาแค่ที่ Homebrew ติดตั้งไว้
 - [ ] **เซ็นไฟล์ (code signing)**: ไฟล์ .exe ยังไม่ได้เซ็น Windows จึงขึ้นเตือน SmartScreen
   - บน macOS ต้อง sign และ notarize ด้วย
 - [ ] **CI บน GitHub Actions**: ยังไม่มีเลย
   - ควรรันเทสต์, clippy และ svelte-check ทุก PR
-  - ควร build ตัวติดตั้งแนบไว้ใน GitHub Releases เมื่อสร้าง tag
+  - ควร build zip ของ Windows (และ .dmg ของ macOS) แนบใน GitHub Releases เองเมื่อสร้าง tag แทนการทำมือ
 - [ ] **Windows ARM64**: ยังไม่มี build (Ghostscript ไม่มีตัว ARM64 อย่างเป็นทางการ)
   - เครื่อง ARM ใช้ตัว x64 หรือ x86 ผ่าน emulation ได้
 - [ ] **อัปเดตอัตโนมัติ** (Tauri updater)
@@ -239,7 +290,7 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 
 ### เก็บกวาดเล็กๆ
 
-- [x] **README ล้าสมัย**: แก้แล้ว (สถานะ, รายการความสามารถ และวิธีติดตั้งบน Windows)
+- [x] **README ล้าสมัย**: แก้แล้ว (สถานะ, รายการความสามารถ, วิธีติดตั้งบน Windows และลิงก์ดาวน์โหลดจาก Releases)
 - [x] **คอมเมนต์ค้างใน `src/routes/+page.svelte`**: แก้แล้วในขั้นที่ 4
 - [x] **เทสต์ ``every_part_fits_and_all_pages_are_kept`` ไม่ผ่านบน Windows**: เทสต์ส่งชื่อไฟล์ภาษาไทยให้ gs ตรงๆ
   แก้ให้ผ่าน ``paths::input`` เหมือนที่ engine ทำ (บน Linux ผ่านมาตลอด)
