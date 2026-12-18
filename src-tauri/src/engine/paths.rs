@@ -133,7 +133,7 @@ fn short_path(_: &Path) -> Option<PathBuf> {
 }
 
 /// An ASCII-named folder in the system temp folder for stand-in files.
-fn work_dir() -> io::Result<PathBuf> {
+pub fn work_dir() -> io::Result<PathBuf> {
     let base = std::env::temp_dir();
     let dir = base.join("squeeza");
     fs::create_dir_all(&dir)?;
@@ -142,7 +142,7 @@ fn work_dir() -> io::Result<PathBuf> {
     })
 }
 
-fn unique_name(kind: &str, ext: &str) -> String {
+pub fn unique_name(kind: &str, ext: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{kind}-{}-{n}.{ext}", std::process::id())

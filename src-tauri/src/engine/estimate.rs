@@ -422,7 +422,7 @@ mod tests {
             let guessed = expected_parts(&e, target).unwrap();
             let output = output_path(&input, &format!("_{share}"));
             let outcome = crate::engine::split::compress_to_target_or_split(
-                &gs, &input, &output, target, &split_level, &AtomicBool::new(false), |_| {},
+                &gs, &input, &output, target, &split_level, None, &AtomicBool::new(false), |_| {},
             )
             .unwrap();
             let Outcome::Split { parts: real, .. } = outcome else { panic!("{outcome:?}") };

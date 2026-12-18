@@ -10,7 +10,7 @@
 //! Each new guess stays between the closest run under the target and the closest
 //! run over it, so the search cannot run away.
 
-use super::{run_once, Error, Outcome, Progress, Settings, TempFile};
+use super::{run, Error, Outcome, Progress, Settings, TempFile};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -121,9 +121,11 @@ pub fn compress_to_target(
     let mut pass = 1;
     while let Some(d) = dpi.filter(|_| pass <= MAX_PASSES) {
         let tmp = TempFile::next_to(output);
-        let size = run_once(gs, input, &tmp.0, &settings_for(d), None, cancel, |page, total| {
-            on_progress(Progress { page, total, pass, passes: MAX_PASSES })
+        let r = run(gs, input, &tmp.0, &settings_for(d), None, cancel, |page, total| {
+            on_progress(Progress::run(page, total, pass, MAX_PASSES))
         })?;
+        kept.repaired |= r.repaired;
+        let size = r.size;
         tries.push(Try { dpi: d, size });
         #[cfg(test)]
         eprintln!("  pass {pass}: {d} dpi -> {size}");
@@ -140,6 +142,8 @@ pub fn compress_to_target(
 struct Kept {
     best_under: Option<(u64, TempFile)>,
     smallest: Option<(u64, TempFile)>,
+    /// Some run had to repair the input.
+    repaired: bool,
 }
 
 impl Kept {
@@ -157,14 +161,14 @@ impl Kept {
         let out = output.to_string_lossy().into_owned();
         if let Some((compressed, file)) = self.best_under {
             file.persist(output)?;
-            return Ok(Outcome::Compressed { output: out, original, compressed });
+            return Ok(Outcome::Compressed { output: out, original, compressed, repaired: self.repaired });
         }
         let (compressed, file) = self.smallest.expect("at least one run finished");
         if compressed >= original {
             return Ok(Outcome::KeptOriginal { original, attempted: compressed });
         }
         file.persist(output)?;
-        Ok(Outcome::TargetMissed { output: out, original, compressed, target })
+        Ok(Outcome::TargetMissed { output: out, original, compressed, target, repaired: self.repaired })
     }
 }
 

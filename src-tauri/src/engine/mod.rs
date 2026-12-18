@@ -6,6 +6,7 @@ pub mod ghostscript;
 mod paths;
 pub mod split;
 pub mod target;
+pub mod unlock;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -80,14 +81,23 @@ pub struct Progress {
     pub pass: u32,
     /// The most runs this file can take.
     pub passes: u32,
+    /// Cutting the file into parts rather than compressing it.
+    pub splitting: bool,
+}
+
+impl Progress {
+    pub fn run(page: u32, total: Option<u32>, pass: u32, passes: u32) -> Self {
+        Progress { page, total, pass, passes, splitting: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Outcome {
-    /// The smaller file was written to `output`.
+    /// The smaller file was written to `output`. `repaired`: Ghostscript had to
+    /// repair or skip broken parts of the original, so something may be missing.
     #[serde(rename_all = "camelCase")]
-    Compressed { output: String, original: u64, compressed: u64 },
+    Compressed { output: String, original: u64, compressed: u64, repaired: bool },
     /// The result was not smaller, so nothing was written and the original stays as it is.
     #[serde(rename_all = "camelCase")]
     KeptOriginal { original: u64, attempted: u64 },
@@ -97,12 +107,18 @@ pub enum Outcome {
     /// Target-size mode: even the strongest settings stayed above the target.
     /// The smallest result was written to `output`.
     #[serde(rename_all = "camelCase")]
-    TargetMissed { output: String, original: u64, compressed: u64, target: u64 },
-    /// Target-size mode with splitting: even the strongest settings stayed above
-    /// the target, so the file was cut into parts of at most `target` bytes each
-    /// (but for single pages bigger than that, flagged `over`).
+    TargetMissed { output: String, original: u64, compressed: u64, target: u64, repaired: bool },
+    /// The file was cut into parts: of at most `target` bytes each (target-size
+    /// mode with splitting, when it could not get that small whole; single pages
+    /// bigger than that are flagged `over`), and/or of at most `pages_per_part` pages.
     #[serde(rename_all = "camelCase")]
-    Split { parts: Vec<split::Part>, original: u64, target: u64 },
+    Split {
+        parts: Vec<split::Part>,
+        original: u64,
+        target: Option<u64>,
+        pages_per_part: Option<u32>,
+        repaired: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -110,6 +126,12 @@ pub enum Outcome {
 pub enum Error {
     GhostscriptNotFound,
     PasswordProtected,
+    /// The password given does not open the file.
+    WrongPassword,
+    /// The file is too broken for Ghostscript to read; carries its message.
+    Damaged(String),
+    /// The file is not a PDF at all (empty, or something else named .pdf).
+    NotPdf,
     Cancelled,
     /// Ghostscript failed; carries the end of its output.
     Ghostscript(String),
@@ -127,6 +149,9 @@ impl std::fmt::Display for Error {
         match self {
             Error::GhostscriptNotFound => write!(f, "Ghostscript not found"),
             Error::PasswordProtected => write!(f, "the PDF is password protected"),
+            Error::WrongPassword => write!(f, "wrong password"),
+            Error::Damaged(m) => write!(f, "the PDF is damaged: {m}"),
+            Error::NotPdf => write!(f, "the file is not a PDF"),
             Error::Cancelled => write!(f, "cancelled"),
             Error::Ghostscript(m) => write!(f, "Ghostscript failed: {m}"),
             Error::Io(m) => write!(f, "{m}"),
@@ -193,14 +218,28 @@ pub fn compress(
 ) -> Result<Outcome, Error> {
     let original = fs::metadata(input)?.len();
     let tmp = TempFile::next_to(output);
-    let compressed = run_once(gs, input, &tmp.0, settings, None, cancel, |page, total| {
-        on_progress(Progress { page, total, pass: 1, passes: 1 })
+    let run = run(gs, input, &tmp.0, settings, None, cancel, |page, total| {
+        on_progress(Progress::run(page, total, 1, 1))
     })?;
-    if compressed >= original {
-        return Ok(Outcome::KeptOriginal { original, attempted: compressed });
+    if run.size >= original {
+        return Ok(Outcome::KeptOriginal { original, attempted: run.size });
     }
     tmp.persist(output)?;
-    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed })
+    Ok(Outcome::Compressed {
+        output: output.to_string_lossy().into_owned(),
+        original,
+        compressed: run.size,
+        repaired: run.repaired,
+    })
+}
+
+/// What one Ghostscript run produced.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Run {
+    pub size: u64,
+    /// Ghostscript reported errors it repaired or ignored: the input is
+    /// damaged, and the output may lack what could not be read.
+    pub repaired: bool,
 }
 
 /// One Ghostscript run from `input` into `out`. Returns the size of `out`.
@@ -212,12 +251,42 @@ pub(crate) fn run_once(
     settings: &Settings,
     page_list: Option<&str>,
     cancel: &AtomicBool,
-    mut on_page: impl FnMut(u32, Option<u32>),
+    on_page: impl FnMut(u32, Option<u32>),
 ) -> Result<u64, Error> {
+    run(gs, input, out, settings, page_list, cancel, on_page).map(|r| r.size)
+}
+
+/// Like `run_once`, also saying whether the input needed repairs.
+pub(crate) fn run(
+    gs: &Path,
+    input: &Path,
+    out: &Path,
+    settings: &Settings,
+    page_list: Option<&str>,
+    cancel: &AtomicBool,
+    on_page: impl FnMut(u32, Option<u32>),
+) -> Result<Run, Error> {
+    run_with(gs, input, out, |i, o| ghostscript::args(settings, i, o, page_list), cancel, on_page)
+}
+
+/// One Ghostscript run with the arguments `args(input, output)` gives, for the
+/// paths Ghostscript can open.
+pub(crate) fn run_with(
+    gs: &Path,
+    input: &Path,
+    out: &Path,
+    args: impl FnOnce(&Path, &Path) -> Vec<String>,
+    cancel: &AtomicBool,
+    mut on_page: impl FnMut(u32, Option<u32>),
+) -> Result<Run, Error> {
+    // Anything else would be read as PostScript, with errors that say nothing.
+    if !has_pdf_header(input)? {
+        return Err(Error::NotPdf);
+    }
     let gs_in = paths::input(input)?;
     let gs_out = paths::output(out)?;
     let mut cmd = Command::new(gs);
-    cmd.args(ghostscript::args(settings, &gs_in.path, &gs_out.path, page_list))
+    cmd.args(args(&gs_in.path, &gs_out.path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -237,6 +306,7 @@ pub(crate) fn run_once(
     let mut total = None;
     let mut pages_done = 0;
     let mut tail: Vec<String> = Vec::new();
+    let mut repaired = false;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -252,6 +322,7 @@ pub(crate) fn run_once(
                         on_page(page, total)
                     }
                     ghostscript::Line::Other => {
+                        repaired |= ghostscript::is_repair_notice(&line);
                         tail.push(line);
                         if tail.len() > 20 {
                             tail.remove(0);
@@ -266,6 +337,7 @@ pub(crate) fn run_once(
         if let Some(status) = child.try_wait()? {
             // Drain whatever is still buffered.
             for line in rx.try_iter() {
+                repaired |= ghostscript::is_repair_notice(&line);
                 tail.push(line);
             }
             break status;
@@ -287,16 +359,23 @@ pub(crate) fn run_once(
             .filter(|l| !l.is_empty() && !is_banner(l))
             .collect();
         let start = last.len().saturating_sub(4);
-        return Err(Error::Ghostscript(last[start..].join("\n")));
+        let message = last[start..].join("\n");
+        // Ghostscript could not make sense of the file at all.
+        if status.success() && pages_done == 0 || ghostscript::is_unreadable_notice(&text) {
+            return Err(Error::Damaged(message));
+        }
+        return Err(Error::Ghostscript(message));
     }
 
     drop(gs_in);
     gs_out.finish()?;
     let size = fs::metadata(out)?.len();
     if size == 0 || !starts_with_pdf_header(out)? {
-        return Err(Error::Ghostscript("Ghostscript produced no PDF".into()));
+        // Seen with truncated files: every page "done", nothing written.
+        let message = if repaired { "the file is cut short or broken" } else { "Ghostscript produced no PDF" };
+        return Err(Error::Damaged(message.into()));
     }
-    Ok(size)
+    Ok(Run { size, repaired })
 }
 
 /// Sends each line of `stream` to `tx` from a background thread.
@@ -352,6 +431,15 @@ fn starts_with_pdf_header(p: &Path) -> std::io::Result<bool> {
     let mut buf = [0u8; 5];
     let n = File::open(p)?.read(&mut buf)?;
     Ok(&buf[..n] == b"%PDF-")
+}
+
+/// Whether "%PDF-" appears in the first 1024 bytes, where readers look for it
+/// (some files carry a few bytes of junk before it).
+fn has_pdf_header(p: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(1024);
+    File::open(p)?.take(1024).read_to_end(&mut buf)?;
+    Ok(buf.windows(5).any(|w| w == b"%PDF-"))
 }
 
 #[cfg(test)]
@@ -413,7 +501,7 @@ false 3 colorimage grestore showpage
         let Outcome::Compressed { original, compressed, .. } = outcome else { panic!("{outcome:?}") };
         assert!(compressed * 3 < original, "{original} -> {compressed}");
         assert!(starts_with_pdf_header(&output).unwrap());
-        assert_eq!(seen.last(), Some(&Progress { page: 2, total: Some(2), pass: 1, passes: 1 }));
+        assert_eq!(seen.last(), Some(&Progress::run(2, Some(2), 1, 1)));
         assert!(no_temp_files_left(&d));
     }
 
@@ -470,13 +558,41 @@ false 3 colorimage grestore showpage
     #[test]
     fn reports_broken_files() {
         let Some((gs, d)) = setup("broken") else { return };
-        let input = d.join("broken.pdf");
-        fs::write(&input, b"%PDF-1.4\nthis is not really a pdf\n").unwrap();
-        let output = output_path(&input, "_compressed");
-        let outcome = compress(&gs, &input, &output, &Level::Medium.settings(), &AtomicBool::new(false), |_| {});
-        assert!(matches!(outcome, Err(Error::Ghostscript(_))), "{outcome:?}");
-        assert!(!output.exists());
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("garbage.pdf", b"%PDF-1.4\nthis is not really a pdf\n".to_vec()),
+            ("empty.pdf", Vec::new()),
+            ("not-a-pdf.pdf", b"PK\x03\x04 a zip file renamed".to_vec()),
+        ];
+        for (name, bytes) in cases {
+            let input = d.join(name);
+            fs::write(&input, bytes).unwrap();
+            let output = output_path(&input, "_compressed");
+            let outcome = compress(&gs, &input, &output, &Level::Medium.settings(), &AtomicBool::new(false), |_| {});
+            match name {
+                "garbage.pdf" => assert!(matches!(outcome, Err(Error::Damaged(_))), "{name}: {outcome:?}"),
+                _ => assert_eq!(outcome, Err(Error::NotPdf), "{name}"),
+            }
+            assert!(!output.exists());
+        }
         assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn repaired_files_are_flagged() {
+        let Some((gs, d)) = setup("repaired") else { return };
+        let whole = fs::read(make_pdf(&gs, &d, "whole.pdf", MIXED_PS, &[])).unwrap();
+        let cases = [("whole.pdf", false), ("half.pdf", true)];
+        fs::write(d.join("half.pdf"), &whole[..whole.len() / 2]).unwrap();
+        for (name, expected) in cases {
+            let input = d.join(name);
+            let output = output_path(&input, "_compressed");
+            match compress(&gs, &input, &output, &Level::Medium.settings(), &AtomicBool::new(false), |_| {}) {
+                Ok(Outcome::Compressed { repaired, .. }) => assert_eq!(repaired, expected, "{name}"),
+                // Cut in half, the file may also lose too much to be written at all.
+                Err(Error::Damaged(_)) if expected => {}
+                other => panic!("{name}: {other:?}"),
+            }
+        }
     }
 
     #[test]

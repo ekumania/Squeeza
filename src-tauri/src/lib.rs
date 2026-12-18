@@ -165,10 +165,42 @@ fn set_ghostscript_path(choice: State<'_, GsChoice>, path: Option<String>) -> Re
     Ok(ghostscript_info(choice))
 }
 
+/// With a password, a decrypted copy of `path` that the engine reads instead
+/// (removed when dropped); without one, nothing.
+fn unlocked(
+    gs: &Path,
+    path: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Option<engine::unlock::Unlocked>, Error> {
+    password.filter(|p| !p.is_empty()).map(|p| engine::unlock::unlock(gs, path, p, cancel)).transpose()
+}
+
+/// Puts the size of the file the user gave back into `outcome`, which was
+/// worked out on its decrypted copy.
+fn with_original(outcome: Outcome, size: u64) -> Outcome {
+    match outcome {
+        Outcome::Compressed { output, compressed, repaired, .. } => {
+            Outcome::Compressed { output, original: size, compressed, repaired }
+        }
+        Outcome::KeptOriginal { attempted, .. } => Outcome::KeptOriginal { original: size, attempted },
+        Outcome::AlreadySmall { target, .. } => Outcome::AlreadySmall { original: size, target },
+        Outcome::TargetMissed { output, compressed, target, repaired, .. } => {
+            Outcome::TargetMissed { output, original: size, compressed, target, repaired }
+        }
+        Outcome::Split { parts, target, pages_per_part, repaired, .. } => {
+            Outcome::Split { parts, original: size, target, pages_per_part, repaired }
+        }
+    }
+}
+
 /// Compresses one file, by default next to the original as `<name>_compressed.pdf`
 /// (or `<name>_compressed_part1.pdf`, … when it is split); `output` can change
-/// the folder and the suffix. Sends `compress-progress` events while it runs.
+/// the folder and the suffix. `pages_per_part` cuts the result into parts of
+/// at most that many pages; `password` opens a protected file (the result has
+/// none). Sends `compress-progress` events while it runs.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn compress_file(
     app: AppHandle,
     jobs: State<'_, Jobs>,
@@ -177,10 +209,12 @@ async fn compress_file(
     path: String,
     mode: Mode,
     output: Option<OutputOptions>,
+    pages_per_part: Option<u32>,
+    password: Option<String>,
 ) -> Result<Outcome, Error> {
     let gs = choice.path()?;
-    let input = PathBuf::from(&path);
-    let output = output.unwrap_or_default().reserve(&input, &writing)?;
+    let given = PathBuf::from(&path);
+    let output = output.unwrap_or_default().reserve(&given, &writing)?;
     let cancel = jobs.start(&path);
     let flag = cancel.clone();
 
@@ -190,7 +224,9 @@ async fn compress_file(
         let report = |progress| {
             let _ = app.emit("compress-progress", ProgressEvent { path: event_path.clone(), progress });
         };
-        match mode {
+        let copy = unlocked(&gs, &given, password.as_deref(), &cancel)?;
+        let input = copy.as_ref().map_or(given.clone(), |c| c.path.clone());
+        let outcome = match mode {
             Mode::Level { level } => engine::compress(&gs, &input, &out, &level.settings(), &cancel, report),
             Mode::Custom { image_dpi, jpeg_quality } => {
                 engine::compress(&gs, &input, &out, &Settings::custom(image_dpi, jpeg_quality), &cancel, report)
@@ -204,10 +240,19 @@ async fn compress_file(
                 &out,
                 bytes,
                 &split_level.settings(),
+                pages_per_part,
                 &cancel,
                 report,
             ),
-        }
+        }?;
+        let outcome = match pages_per_part {
+            Some(n) => engine::split::limit_pages(outcome, &input, &out, n, &cancel, report)?,
+            None => outcome,
+        };
+        Ok(match copy {
+            Some(_) => with_original(outcome, std::fs::metadata(&given)?.len()),
+            None => outcome,
+        })
     })
     .await
     .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
@@ -238,29 +283,48 @@ async fn estimate_file(
     choice: State<'_, GsChoice>,
     path: String,
     mode: Mode,
+    password: Option<String>,
 ) -> Result<engine::estimate::Estimate, Error> {
     let gs = choice.path()?;
     let key = estimate_key(&path);
     let cancel = jobs.start(&key);
     let flag = cancel.clone();
 
-    let input = PathBuf::from(&path);
+    let given = PathBuf::from(&path);
     let strongest = engine::target::settings_for(engine::target::MIN_DPI);
-    let result = tauri::async_runtime::spawn_blocking(move || match mode {
-        Mode::Level { level } => engine::estimate::estimate(&gs, &input, &level.settings(), &cancel),
-        Mode::Custom { image_dpi, jpeg_quality } => {
-            engine::estimate::estimate(&gs, &input, &Settings::custom(image_dpi, jpeg_quality), &cancel)
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let copy = unlocked(&gs, &given, password.as_deref(), &cancel)?;
+        let input = copy.as_ref().map_or(given.clone(), |c| c.path.clone());
+        let mut estimate = estimate_with_mode(&gs, &input, mode, &strongest, &cancel)?;
+        if copy.is_some() {
+            estimate.original = std::fs::metadata(&given)?.len();
         }
-        Mode::Target { split: false, .. } => engine::estimate::estimate(&gs, &input, &strongest, &cancel),
-        Mode::Target { split: true, split_level, .. } => {
-            engine::estimate::estimate_split(&gs, &input, &strongest, &split_level.settings(), &cancel)
-        }
+        Ok(estimate)
     })
     .await
     .unwrap_or_else(|e| Err(Error::Io(e.to_string())));
 
     jobs.finish(&key, &flag);
     result
+}
+
+fn estimate_with_mode(
+    gs: &Path,
+    input: &Path,
+    mode: Mode,
+    strongest: &Settings,
+    cancel: &AtomicBool,
+) -> Result<engine::estimate::Estimate, Error> {
+    match mode {
+        Mode::Level { level } => engine::estimate::estimate(gs, input, &level.settings(), cancel),
+        Mode::Custom { image_dpi, jpeg_quality } => {
+            engine::estimate::estimate(gs, input, &Settings::custom(image_dpi, jpeg_quality), cancel)
+        }
+        Mode::Target { split: false, .. } => engine::estimate::estimate(gs, input, strongest, cancel),
+        Mode::Target { split: true, split_level, .. } => {
+            engine::estimate::estimate_split(gs, input, strongest, &split_level.settings(), cancel)
+        }
+    }
 }
 
 #[tauri::command]

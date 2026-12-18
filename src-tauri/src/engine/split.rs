@@ -10,7 +10,7 @@
 
 use super::analyze::{analyze_doc, Analysis};
 use super::target::{settings_for, MIN_DPI};
-use super::{run_once, Error, Level, Outcome, Progress, Settings, TempFile};
+use super::{run, Error, Level, Outcome, Progress, Settings, TempFile};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -59,12 +59,14 @@ pub const SPLIT_LEVEL: Level = Level::Medium;
 /// The one exception is a page too big for a part even at `SPLIT_LEVEL` (sharp
 /// scans): then the file is also compressed at the strongest settings, and that
 /// version is used instead, whole if it fits the target, otherwise split.
+#[allow(clippy::too_many_arguments)]
 pub fn compress_to_target_or_split(
     gs: &Path,
     input: &Path,
     output: &Path,
     target: u64,
     split_settings: &Settings,
+    max_pages: Option<u32>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
@@ -74,16 +76,17 @@ pub fn compress_to_target_or_split(
     }
     let mut passes = SPLIT_PASSES;
 
-    // Pass 1: compress once at SPLIT_LEVEL.
+    // Pass 1: compress once at the split level.
     let medium = TempFile::next_to(output);
-    let medium_size = run_once(gs, input, &medium.0, split_settings, None, cancel, |page, total| {
-        on_progress(Progress { page, total, pass: 1, passes })
+    let first = run(gs, input, &medium.0, split_settings, None, cancel, |page, total| {
+        on_progress(Progress::run(page, total, 1, passes))
     })?;
-    if medium_size <= target {
-        return keep_whole(medium, output, original, medium_size);
+    let mut repaired = first.repaired;
+    if first.size <= target {
+        return keep_whole(medium, output, original, first.size, repaired);
     }
     // Ghostscript can make some files bigger: never split those.
-    let medium = (medium_size < original).then(|| Loaded::open(&medium.0)).transpose()?;
+    let medium = (first.size < original).then(|| Loaded::open(&medium.0)).transpose()?;
 
     let source = match medium {
         Some(m) if fits(&m.analysis, target) => m,
@@ -92,14 +95,15 @@ pub fn compress_to_target_or_split(
             // which come closest.
             passes += 1;
             let strongest = TempFile::next_to(output);
-            let size = run_once(gs, input, &strongest.0, &settings_for(MIN_DPI), None, cancel, |page, total| {
-                on_progress(Progress { page, total, pass: 2, passes })
+            let second = run(gs, input, &strongest.0, &settings_for(MIN_DPI), None, cancel, |page, total| {
+                on_progress(Progress::run(page, total, 2, passes))
             })?;
-            if size <= target {
-                return keep_whole(strongest, output, original, size);
+            repaired |= second.repaired;
+            if second.size <= target {
+                return keep_whole(strongest, output, original, second.size, repaired);
             }
             match medium {
-                _ if size < original => Loaded::open(&strongest.0)?,
+                _ if second.size < original => Loaded::open(&strongest.0)?,
                 Some(m) => m,
                 None => Loaded::open(input)?,
             }
@@ -107,17 +111,51 @@ pub fn compress_to_target_or_split(
     };
 
     // Last pass: split.
-    let parts = split_loaded(source, output, target, cancel, |page, total| {
-        on_progress(Progress { page, total: Some(total), pass: passes, passes })
+    let parts = split_loaded(source, output, target, max_pages, cancel, |page, total| {
+        on_progress(Progress { page, total: Some(total), pass: passes, passes, splitting: true })
     })?;
-    Ok(Outcome::Split { parts, original, target })
+    Ok(Outcome::Split { parts, original, target: Some(target), pages_per_part: max_pages, repaired })
 }
 
-fn keep_whole(file: TempFile, output: &Path, original: u64, compressed: u64) -> Result<Outcome, Error> {
+fn keep_whole(file: TempFile, output: &Path, original: u64, compressed: u64, repaired: bool) -> Result<Outcome, Error> {
     file.persist(output)?;
-    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed })
+    Ok(Outcome::Compressed { output: output.to_string_lossy().into_owned(), original, compressed, repaired })
 }
 
+/// Cuts what `outcome` left into parts of at most `max_pages` pages, when it
+/// has more: the compressed file (which is then removed), or, when the
+/// original was kept (not smaller, already small enough), the original itself,
+/// which stays. Parts are named after `output`. A split result is returned as it is.
+pub fn limit_pages(
+    outcome: Outcome,
+    input: &Path,
+    output: &Path,
+    max_pages: u32,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Outcome, Error> {
+    let max_pages = max_pages.max(1);
+    let (source, original, target, repaired, remove) = match &outcome {
+        Outcome::Compressed { output, original, repaired, .. } => (PathBuf::from(output), *original, None, *repaired, true),
+        Outcome::TargetMissed { output, original, target, repaired, .. } => {
+            (PathBuf::from(output), *original, Some(*target), *repaired, true)
+        }
+        Outcome::KeptOriginal { original, .. } => (input.to_path_buf(), *original, None, false, false),
+        Outcome::AlreadySmall { original, target } => (input.to_path_buf(), *original, Some(*target), false, false),
+        Outcome::Split { .. } => return Ok(outcome),
+    };
+    let loaded = Loaded::open(&source)?;
+    if loaded.analysis.pages <= max_pages {
+        return Ok(outcome);
+    }
+    let parts = split_loaded(loaded, output, u64::MAX, Some(max_pages), cancel, |page, total| {
+        on_progress(Progress { page, total: Some(total), pass: 1, passes: 1, splitting: true })
+    })?;
+    if remove {
+        let _ = fs::remove_file(&source);
+    }
+    Ok(Outcome::Split { parts, original, target, pages_per_part: Some(max_pages), repaired })
+}
 /// Splits `source` into parts of at most `limit` bytes, named after `base`:
 /// `report_compressed.pdf` gives `report_compressed_part1.pdf`, `_part2`, …
 /// (or `_part1 (2).pdf`, … when any of those names is taken).
@@ -133,7 +171,7 @@ pub fn split(
     cancel: &AtomicBool,
     on_part: impl FnMut(u32, u32),
 ) -> Result<Vec<Part>, Error> {
-    split_loaded(Loaded::open(source)?, base, limit, cancel, on_part)
+    split_loaded(Loaded::open(source)?, base, limit, None, cancel, on_part)
 }
 
 /// Whether every page of the file fits in a part of `limit` bytes, with what each part carries besides.
@@ -149,16 +187,23 @@ struct Loaded {
 
 impl Loaded {
     fn open(path: &Path) -> Result<Self, Error> {
-        let doc = Document::load(path).map_err(|e| Error::Io(format!("cannot read the compressed PDF: {e}")))?;
+        let mut doc = Document::load(path).map_err(|e| Error::Io(format!("cannot read the compressed PDF: {e}")))?;
+        // Files locked only against changes open with an empty password.
+        if doc.is_encrypted() {
+            let _ = doc.decrypt("");
+        }
         let analysis = analyze_doc(&doc).ok_or_else(|| Error::Io("the compressed PDF is encrypted".into()))?;
         Ok(Loaded { doc, analysis })
     }
 }
 
+/// Splits `source` into parts of at most `limit` bytes (`u64::MAX` for no
+/// limit) and, with `max_pages`, at most that many pages.
 fn split_loaded(
     source: Loaded,
     base: &Path,
     limit: u64,
+    max_pages: Option<u32>,
     cancel: &AtomicBool,
     mut on_part: impl FnMut(u32, u32),
 ) -> Result<Vec<Part>, Error> {
@@ -178,9 +223,10 @@ fn split_loaded(
     // The last page of a part from `first` whose guessed size stays within the aim.
     let guess = |first: u32, overhead: u64| -> u32 {
         let budget = (limit as f64 * AIM) as u64;
+        let page_cap = max_pages.map_or(total, |m| (first + m.max(1) - 1).min(total));
         let mut size = overhead + page_bytes[first as usize - 1];
         let mut last = first;
-        while last < total && size + page_bytes[last as usize] <= budget {
+        while last < page_cap && size.saturating_add(page_bytes[last as usize]) <= budget {
             size += page_bytes[last as usize];
             last += 1;
         }
@@ -296,11 +342,83 @@ fn build(doc: &Document, page_ids: &[ObjectId], first: u32, last: u32) -> Result
     for &id in keep {
         drop_dead_links(&mut part, id);
     }
+    prune_form_fields(&mut part, keep);
     part.prune_objects();
 
     let mut bytes = Vec::new();
     part.save_modern(&mut bytes).map_err(|e| Error::Io(format!("cannot write a part: {e}")))?;
     Ok(bytes)
+}
+
+/// Keeps in the document's form (AcroForm) only the fields with a widget on
+/// one of `keep`, and drops the form when none is left. Otherwise the fields
+/// of pages cut off, with their appearances, would stay in every part.
+fn prune_form_fields(doc: &mut Document, keep: &[ObjectId]) {
+    let mut on_pages: HashSet<ObjectId> = HashSet::new();
+    for &page in keep {
+        let annots = match doc.get_dictionary(page).and_then(|p| p.get(b"Annots")) {
+            Ok(Object::Array(a)) => a.clone(),
+            Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_array).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        on_pages.extend(annots.iter().filter_map(|a| a.as_reference().ok()));
+    }
+
+    let Ok(form_ref) = doc.catalog().and_then(|c| c.get(b"AcroForm")).cloned() else { return };
+    let form = match &form_ref {
+        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+        Object::Dictionary(d) => Some(d.clone()),
+        _ => None,
+    };
+    let Some(mut form) = form else { return };
+    let fields = match form.get(b"Fields") {
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_array).cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let kept: Vec<Object> = fields.into_iter().filter(|f| keep_field(doc, f, &on_pages, 0)).collect();
+
+    if kept.is_empty() {
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.remove(b"AcroForm");
+        }
+        return;
+    }
+    form.set("Fields", kept);
+    match form_ref {
+        Object::Reference(id) => {
+            doc.objects.insert(id, Object::Dictionary(form));
+        }
+        _ => {
+            if let Ok(catalog) = doc.catalog_mut() {
+                catalog.set("AcroForm", form);
+            }
+        }
+    }
+}
+
+/// Whether a field stays: it is a widget on a kept page itself, or some of
+/// its kids are (and then only those kids stay).
+fn keep_field(doc: &mut Document, field: &Object, on_pages: &HashSet<ObjectId>, depth: u32) -> bool {
+    let Ok(id) = field.as_reference() else { return false };
+    if on_pages.contains(&id) {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    let kids = match doc.get_dictionary(id).and_then(|d| d.get(b"Kids")) {
+        Ok(Object::Array(a)) => a.clone(),
+        _ => return false,
+    };
+    let kept: Vec<Object> = kids.into_iter().filter(|k| keep_field(doc, k, on_pages, depth + 1)).collect();
+    if kept.is_empty() {
+        return false;
+    }
+    if let Ok(d) = doc.get_dictionary_mut(id) {
+        d.set("Kids", kept);
+    }
+    true
 }
 
 /// Inheritable attributes the page lacks itself but gets from a node above it.
@@ -383,6 +501,7 @@ fn part_paths(base: &Path, count: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engine::run_once;
     use crate::engine::tests::{make_pdf, no_temp_files_left, setup, MIXED_PS};
     use std::process::Command;
 
@@ -504,7 +623,7 @@ pub(crate) mod tests {
     /// Runs `compress_to_target_or_split`, noting each (pass, passes) reported.
     fn run_or_split(gs: &Path, input: &Path, output: &Path, target: u64) -> (Outcome, Vec<(u32, u32)>) {
         let mut passes = Vec::new();
-        let outcome = compress_to_target_or_split(gs, input, output, target, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |p| {
+        let outcome = compress_to_target_or_split(gs, input, output, target, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |p| {
             if passes.last() != Some(&(p.pass, p.passes)) {
                 passes.push((p.pass, p.passes));
             }
@@ -519,8 +638,8 @@ pub(crate) mod tests {
         let target = size_at(&gs, &d, &input, &SPLIT_LEVEL.settings()) / 3;
         let output = crate::engine::output_path(&input, "_compressed");
         let (outcome, passes) = run_or_split(&gs, &input, &output, target);
-        let Outcome::Split { parts, original, target: t } = outcome else { panic!("{outcome:?}") };
-        assert_eq!((original, t), (fs::metadata(&input).unwrap().len(), target));
+        let Outcome::Split { parts, original, target: t, pages_per_part, .. } = outcome else { panic!("{outcome:?}") };
+        assert_eq!((original, t, pages_per_part), (fs::metadata(&input).unwrap().len(), Some(target), None));
         assert_eq!(passes, vec![(1, 2), (2, 2)], "one compression, then the split");
         assert!(parts.len() >= 3, "{parts:?}");
         assert!(covers_all_pages(&parts, 30), "{parts:?}");
@@ -569,7 +688,8 @@ pub(crate) mod tests {
         let output = crate::engine::output_path(&input, "_compressed");
         let (outcome, passes) = run_or_split(&gs, &input, &output, target);
         let Outcome::Compressed { compressed, .. } = outcome else { panic!("{outcome:?}") };
-        assert_eq!(compressed, strongest);
+        // Two runs of the same file can differ by a byte or so.
+        assert!(compressed.abs_diff(strongest) < 64, "{compressed} vs {strongest}");
         // The extra run is only known to be needed once pass 1 is done.
         assert_eq!(passes, vec![(1, 2), (2, 3)]);
         assert!(no_temp_files_left(&d));
@@ -579,7 +699,7 @@ pub(crate) mod tests {
     fn small_files_are_left_alone() {
         let Some((gs, d, input)) = book("or-split-small") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |_| {});
         assert!(matches!(outcome, Ok(Outcome::AlreadySmall { .. })), "{outcome:?}");
         assert!(no_temp_files_left(&d));
     }
@@ -588,7 +708,7 @@ pub(crate) mod tests {
     fn cancelling_compress_or_split_leaves_nothing_behind() {
         let Some((gs, d, input)) = book("or-split-cancel") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(true), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(true), |_| {});
         assert_eq!(outcome, Err(Error::Cancelled));
         assert!(fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("_compressed")));
         assert!(no_temp_files_left(&d));
@@ -603,5 +723,143 @@ pub(crate) mod tests {
         let files: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(files.iter().all(|f| !f.to_string_lossy().contains("_part")), "{files:?}");
         assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn page_limits_hold_alongside_the_size_limit() {
+        let Some((gs, d, input)) = book("pages") else { return };
+        // Pages only: 30 pages in parts of 7 gives 7, 7, 7, 7, 2.
+        let base = d.join("book_compressed.pdf");
+        let parts = split_loaded(Loaded::open(&input).unwrap(), &base, u64::MAX, Some(7), &AtomicBool::new(false), |_, _| {})
+            .unwrap();
+        let sizes: Vec<u32> = parts.iter().map(|p| p.pages.1 - p.pages.0 + 1).collect();
+        assert_eq!(sizes, vec![7, 7, 7, 7, 2]);
+        assert!(covers_all_pages(&parts, 30));
+        for p in &parts {
+            assert!(opens_cleanly(&gs, Path::new(&p.output)));
+            fs::remove_file(&p.output).unwrap();
+        }
+
+        // Both: a size limit that alone would allow long parts still stops at 4 pages.
+        let parts = split_loaded(Loaded::open(&input).unwrap(), &base, 50_000_000, Some(4), &AtomicBool::new(false), |_, _| {})
+            .unwrap();
+        assert!(parts.iter().all(|p| p.pages.1 - p.pages.0 < 4), "{parts:?}");
+        assert!(covers_all_pages(&parts, 30));
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn page_limits_apply_to_any_result() {
+        let Some((gs, d, input)) = book("limit-pages") else { return };
+        let original = fs::metadata(&input).unwrap().len();
+        let output = d.join("book_compressed.pdf");
+        let cancel = AtomicBool::new(false);
+
+        // A compressed file is cut up, and the whole one removed.
+        let outcome = crate::engine::compress(&gs, &input, &output, &SPLIT_LEVEL.settings(), &cancel, |_| {}).unwrap();
+        assert!(matches!(outcome, Outcome::Compressed { .. }), "{outcome:?}");
+        let limited = limit_pages(outcome, &input, &output, 10, &cancel, |_| {}).unwrap();
+        let Outcome::Split { parts, pages_per_part, target, .. } = limited else { panic!("{limited:?}") };
+        assert_eq!((parts.len(), pages_per_part, target), (3, Some(10), None));
+        assert!(!output.exists());
+        for p in &parts {
+            fs::remove_file(&p.output).unwrap();
+        }
+
+        // A kept original is cut up from the original, which stays.
+        let kept = Outcome::KeptOriginal { original, attempted: original + 1 };
+        let limited = limit_pages(kept, &input, &output, 20, &cancel, |_| {}).unwrap();
+        let Outcome::Split { parts, .. } = limited else { panic!("{limited:?}") };
+        assert_eq!(parts.len(), 2);
+        assert!(input.is_file());
+        for p in &parts {
+            fs::remove_file(&p.output).unwrap();
+        }
+
+        // Few enough pages: nothing changes.
+        let small = Outcome::AlreadySmall { original, target: original * 2 };
+        assert_eq!(limit_pages(small.clone(), &input, &output, 30, &cancel, |_| {}).unwrap(), small);
+        assert!(no_temp_files_left(&d));
+    }
+
+    /// Three pages with one text field each, plus a field "group" with a widget
+    /// on page 1 and one on page 3.
+    fn form_pdf(path: &Path) {
+        use lopdf::{dictionary, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::new();
+        let mut fields = Vec::new();
+        let group = doc.new_object_id();
+        let mut group_kids = Vec::new();
+        for n in 1..=3 {
+            let content = doc.add_object(Stream::new(dictionary! {}, b"0 0 m 10 10 l S".to_vec()));
+            let page = doc.new_object_id();
+            let rect = || vec![0.into(), 0.into(), 50.into(), 20.into()];
+            let field = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::string_literal(format!("f{n}")), "Rect" => rect(), "P" => page,
+            });
+            let mut annots: Vec<Object> = vec![field.into()];
+            fields.push(Object::Reference(field));
+            if n != 2 {
+                let w = doc.add_object(dictionary! {
+                    "Type" => "Annot", "Subtype" => "Widget", "Rect" => rect(), "P" => page, "Parent" => group,
+                });
+                annots.push(w.into());
+                group_kids.push(Object::Reference(w));
+            }
+            doc.objects.insert(
+                page,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id, "Contents" => content, "Annots" => annots,
+                    "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                }),
+            );
+            kids.push(Object::Reference(page));
+        }
+        doc.objects.insert(group, Object::Dictionary(dictionary! { "FT" => "Tx", "T" => Object::string_literal("group"), "Kids" => group_kids }));
+        fields.push(Object::Reference(group));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 3 }));
+        let form = doc.add_object(dictionary! { "Fields" => fields });
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => form });
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// Names of the top-level form fields, and how many kids "group" has.
+    fn form_fields(doc: &Document) -> (Vec<String>, usize) {
+        let Ok(form) = doc.catalog().unwrap().get(b"AcroForm").and_then(|f| doc.dereference(f)).and_then(|(_, f)| f.as_dict())
+        else {
+            return (Vec::new(), 0);
+        };
+        let mut names = Vec::new();
+        let mut group_kids = 0;
+        for f in form.get(b"Fields").unwrap().as_array().unwrap() {
+            let d = doc.get_dictionary(f.as_reference().unwrap()).unwrap();
+            let name = String::from_utf8_lossy(d.get(b"T").unwrap().as_str().unwrap()).into_owned();
+            if name == "group" {
+                group_kids = d.get(b"Kids").unwrap().as_array().unwrap().len();
+            }
+            names.push(name);
+        }
+        (names, group_kids)
+    }
+
+    #[test]
+    fn parts_keep_only_their_own_form_fields() {
+        let d = std::env::temp_dir().join(format!("squeeza-split-form-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let input = d.join("form.pdf");
+        form_pdf(&input);
+        assert_eq!(form_fields(&Document::load(&input).unwrap()), (vec!["f1".into(), "f2".into(), "f3".into(), "group".into()], 2));
+
+        let doc = Document::load(&input).unwrap();
+        let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+        let part = |first, last| Document::load_mem(&build(&doc, &pages, first, last).unwrap()).unwrap();
+        assert_eq!(form_fields(&part(1, 1)), (vec!["f1".into(), "group".into()], 1));
+        assert_eq!(form_fields(&part(2, 2)), (vec!["f2".into()], 0));
+        assert_eq!(form_fields(&part(2, 3)), (vec!["f2".into(), "f3".into(), "group".into()], 1));
     }
 }

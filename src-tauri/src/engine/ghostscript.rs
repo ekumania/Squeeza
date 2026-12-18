@@ -46,6 +46,17 @@ pub fn version(path: &Path) -> Option<String> {
     (out.status.success() && looks_right).then_some(text)
 }
 
+/// Ghostscript's closing note when it had to repair or skip broken parts of a
+/// file. It still exits with 0, and pages may have lost images or text.
+pub fn is_repair_notice(line: &str) -> bool {
+    line.contains("This file had errors that were repaired or ignored")
+}
+
+/// Ghostscript's messages for a file it could not read at all.
+pub fn is_unreadable_notice(text: &str) -> bool {
+    text.contains("Couldn't initialise file") || text.contains("No pages will be processed")
+}
+
 /// Ghostscript's console program names, the build matching Squeeza's own first.
 #[cfg(all(windows, target_pointer_width = "64"))]
 const CONSOLE_NAMES: &[&str] = &["gswin64c.exe", "gswin32c.exe", "gs.exe"];
@@ -159,6 +170,36 @@ pub fn args(s: &Settings, input: &Path, output: &Path, page_list: Option<&str>) 
     a.push(format!(
         "<< /ColorImageDict {color} /ColorACSImageDict {color} /GrayImageDict {gray} /GrayACSImageDict {gray} >> setdistillerparams"
     ));
+    a.push("-f".into());
+    a.push(input.to_string_lossy().into_owned());
+    a
+}
+
+/// Arguments to open a password-protected `input` and write it unprotected,
+/// changing as little as Ghostscript allows: no image is scaled, JPEGs pass
+/// through as they are, and other images are stored losslessly.
+pub fn unlock_args(password: &str, input: &Path, output: &Path) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-dSAFER",
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-sDEVICE=pdfwrite",
+        "-dPDFSETTINGS=/default",
+        "-dDownsampleColorImages=false",
+        "-dDownsampleGrayImages=false",
+        "-dDownsampleMonoImages=false",
+        "-dAutoFilterColorImages=false",
+        "-dAutoFilterGrayImages=false",
+        "-dColorImageFilter=/FlateEncode",
+        "-dGrayImageFilter=/FlateEncode",
+        "-dPassThroughJPEGImages=true",
+        "-dPassThroughJPXImages=true",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    a.push(format!("-sPDFPassword={password}"));
+    a.push(format!("-sOutputFile={}", super::paths::escape_output(output)));
     a.push("-f".into());
     a.push(input.to_string_lossy().into_owned());
     a

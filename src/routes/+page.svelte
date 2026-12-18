@@ -19,17 +19,37 @@
   type Output = { folder: string | null; suffix: string };
   type GsInfo = { path: string; version: string | null; chosen: boolean };
   type Part = { output: string; size: number; pages: [number, number]; over: boolean };
+  /// `repaired`: the original was damaged and Ghostscript repaired or skipped
+  /// what it could not read, so something may be missing.
   type Outcome =
-    | { kind: "compressed"; output: string; original: number; compressed: number }
+    | { kind: "compressed"; output: string; original: number; compressed: number; repaired: boolean }
     | { kind: "keptOriginal"; original: number; attempted: number }
     | { kind: "alreadySmall"; original: number; target: number }
-    | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number }
-    | { kind: "split"; parts: Part[]; original: number; target: number };
-  type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
+    | { kind: "targetMissed"; output: string; original: number; compressed: number; target: number; repaired: boolean }
+    | {
+        kind: "split";
+        parts: Part[];
+        original: number;
+        target: number | null;
+        pagesPerPart: number | null;
+        repaired: boolean;
+      };
+  type EngineError = {
+    kind:
+      | "ghostscriptNotFound"
+      | "passwordProtected"
+      | "wrongPassword"
+      | "damaged"
+      | "notPdf"
+      | "cancelled"
+      | "ghostscript"
+      | "io";
+    detail?: string;
+  };
   type Job =
     | { state: "idle" }
-    | { state: "queued"; mode: Mode; output: Output }
-    | { state: "running"; page: number; total: number | null; pass: number; passes: number; mode: Mode }
+    | { state: "queued"; mode: Mode; output: Output; pagesPerPart: number | null }
+    | { state: "running"; page: number; total: number | null; pass: number; passes: number; splitting: boolean }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
   type Estimate = {
@@ -50,7 +70,8 @@
     | { state: "done"; key: string; value: Estimate }
     | { state: "failed"; key: string; error: EngineError };
   /// `touched`: the user ticked or unticked the file, so estimates no longer change that.
-  type Row = FileEntry & { selected: boolean; touched: boolean; job: Job; est: Est | null };
+  /// `password`: what the user typed to open a protected file; kept in memory only.
+  type Row = FileEntry & { selected: boolean; touched: boolean; job: Job; est: Est | null; password?: string };
 
   const MB = 1024 * 1024;
   /// Estimates running at once; each is a Ghostscript process.
@@ -88,6 +109,12 @@
   let suffix = $state(localStorage.getItem("suffix") ?? DEFAULT_SUFFIX);
   /// How many files are compressed at once.
   let workers = $state(stored("workers", DEFAULT_WORKERS));
+  /// Cut every result into files of at most `pagesPerPart` pages.
+  let pageLimit = $state(localStorage.getItem("pageLimit") === "true");
+  let pagesPerPart = $state(stored("pagesPerPart", 50));
+  /// The row asking for a password right now, and what is typed so far.
+  let askingPassword = $state<string | null>(null);
+  let passwordInput = $state("");
   /// Ghostscript picked by hand ("" = the one Squeeza finds by itself).
   let gsChosen = $state(localStorage.getItem("gsChosen") ?? "");
   let gsError = $state<string | null>(null);
@@ -108,6 +135,8 @@
   $effect(() => localStorage.setItem("outputFolder", outputFolder));
   $effect(() => localStorage.setItem("suffix", suffix));
   $effect(() => localStorage.setItem("workers", String(workers)));
+  $effect(() => localStorage.setItem("pageLimit", String(pageLimit)));
+  $effect(() => localStorage.setItem("pagesPerPart", String(pagesPerPart)));
   $effect(() => localStorage.setItem("gsChosen", gsChosen));
 
   const targetValid = $derived(Number.isFinite(targetMb) && targetMb >= 0.05);
@@ -116,6 +145,9 @@
       Number.isInteger(customQuality) && customQuality >= 10 && customQuality <= 100,
   );
   const workersValid = $derived(Number.isInteger(workers) && workers >= 1 && workers <= MAX_WORKERS);
+  const pagesValid = $derived(Number.isInteger(pagesPerPart) && pagesPerPart >= 1 && pagesPerPart <= 100000);
+  /// The page limit as the engine gets it: null for none.
+  const pageCap = $derived(pageLimit && pagesValid ? pagesPerPart : null);
   /// The suffix as the engine will use it (`clean_suffix` in Rust).
   const cleanSuffix = $derived(suffix.replace(/[\/\\:*?"<>|\u0000-\u001f]/g, "").replace(/[. ]+$/, ""));
   /// Without a folder of its own, an empty suffix would only give "name (2).pdf" next to the original.
@@ -131,7 +163,9 @@
           ? "ค่าที่กำหนดเองไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
           : !outputValid
             ? "ต้องมีคำต่อท้ายชื่อไฟล์ เมื่อบันทึกไว้ข้างไฟล์ต้นฉบับ (ดูในหน้าตั้งค่า)"
-            : null,
+            : pageLimit && !pagesValid
+              ? "จำนวนหน้าต่อไฟล์ไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
+              : null,
   );
   const mode = $derived<Mode>(
     choice === "target"
@@ -183,7 +217,7 @@
       const path = row.path;
       row.est = { state: "pending", key };
       estimating++;
-      invoke<Estimate>("estimate_file", { path, mode })
+      invoke<Estimate>("estimate_file", { path, mode, password: row.password ?? null })
         .then((value) => settle(path, key, { state: "done", key, value }))
         .catch((e: EngineError) => settle(path, key, e.kind === "cancelled" ? null : { state: "failed", key, error: e }))
         .finally(() => {
@@ -243,6 +277,8 @@
       v.jbig2 ? "ภาพขาวดำในไฟล์บีบแบบ JBIG2 มาแล้ว อาจลดได้น้อย" : null,
       v.exact ? null : "ประมาณจากการบีบตัวอย่างบางหน้า",
     ].filter(Boolean);
+    const byPages = pageCap !== null && v.pages !== null && v.pages > pageCap ? Math.ceil(v.pages / pageCap) : 0;
+    if (byPages) notes.unshift(`แบ่งเป็นไฟล์ละไม่เกิน ${pageCap} หน้า (~${byPages} ไฟล์)`);
     const title = notes.join("\n");
     const about = v.exact ? "" : "~";
     if (mode.kind === "target") {
@@ -262,8 +298,9 @@
       if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
       return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
     }
-    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
-    return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}`, title };
+    const cut = byPages ? ` ✂${byPages}` : "";
+    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: `ลดได้น้อย${cut}`, tone: "muted", title };
+    return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}${cut}`, title };
   }
 
   /// The file Squeeza wrote for this outcome (the first part, for a split), if any.
@@ -280,7 +317,34 @@
       const pages = p.pages[0] === p.pages[1] ? `หน้า ${p.pages[0]}` : `หน้า ${p.pages[0]}–${p.pages[1]}`;
       return `ไฟล์ที่ ${i + 1}: ${pages} · ${formatSize(p.size)}${p.over ? " ⚠ หน้าเดียวก็เกินขนาด" : ""}`;
     });
-    return [...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
+    const why = [
+      o.target !== null ? `ไฟล์ละไม่เกิน ${formatSize(o.target)}` : null,
+      o.pagesPerPart !== null ? `ไฟล์ละไม่เกิน ${o.pagesPerPart} หน้า` : null,
+    ].filter(Boolean);
+    return [`แบ่ง${why.join(" และ")}`, ...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
+  }
+
+  const REPAIRED = "⚠ ไฟล์ต้นฉบับเสียบางส่วน Ghostscript ซ่อมเท่าที่ทำได้ ควรเปิดดูว่าเนื้อหาครบ";
+
+  /// Errors that a password could fix.
+  const needsPassword = (e: EngineError) => e.kind === "passwordProtected" || e.kind === "wrongPassword";
+
+  function askPassword(row: Row) {
+    askingPassword = row.path;
+    passwordInput = "";
+  }
+
+  /// Tries the typed password: estimates again with it, and the file can be started.
+  function submitPassword(row: Row) {
+    if (!passwordInput) return;
+    row.password = passwordInput;
+    askingPassword = null;
+    passwordInput = "";
+    row.touched = false;
+    if (row.job.state === "failed") row.job = { state: "idle" };
+    if (row.est?.state === "pending") invoke("cancel_estimate", { path: row.path });
+    row.est = null;
+    pump();
   }
 
   const selected = $derived(rows.filter((r) => r.selected && r.kind === "pdf"));
@@ -321,9 +385,10 @@
   function start() {
     const runMode = mode;
     const runOutput = output;
+    const runPages = pageCap;
     if (!running) batch = [];
     for (const r of todo) {
-      r.job = { state: "queued", mode: runMode, output: runOutput };
+      r.job = { state: "queued", mode: runMode, output: runOutput, pagesPerPart: runPages };
       if (!batch.includes(r.path)) batch.push(r.path);
     }
     const limit = workersValid ? workers : DEFAULT_WORKERS;
@@ -341,12 +406,13 @@
     for (;;) {
       const row = rows.find((r) => r.job.state === "queued");
       if (!row || row.job.state !== "queued") return;
-      const { path } = row;
-      const { mode: runMode, output: runOutput } = row.job;
-      row.job = { state: "running", page: 0, total: null, pass: 1, passes: 1, mode: runMode };
+      const { path, password } = row;
+      const { mode: runMode, output: runOutput, pagesPerPart: runPages } = row.job;
+      row.job = { state: "running", page: 0, total: null, pass: 1, passes: 1, splitting: false };
       let job: Job;
       try {
-        job = { state: "done", outcome: await invoke<Outcome>("compress_file", { path, mode: runMode, output: runOutput }) };
+        const args = { path, mode: runMode, output: runOutput, pagesPerPart: runPages, password: password ?? null };
+        job = { state: "done", outcome: await invoke<Outcome>("compress_file", args) };
       } catch (e) {
         const error = e as EngineError;
         job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
@@ -371,6 +437,9 @@
   const errorLabel: Record<EngineError["kind"], string> = {
     ghostscriptNotFound: "ไม่พบ Ghostscript",
     passwordProtected: "ไฟล์ติดรหัสผ่าน",
+    wrongPassword: "รหัสผ่านไม่ถูกต้อง",
+    damaged: "ไฟล์เสีย อ่านไม่ได้",
+    notPdf: "ไม่ใช่ไฟล์ PDF",
     cancelled: "ยกเลิกแล้ว",
     ghostscript: "บีบไม่สำเร็จ",
     io: "อ่าน/เขียนไฟล์ไม่ได้",
@@ -449,11 +518,11 @@
 
   onMount(() => {
     useGhostscript(gsChosen);
-    type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number };
+    type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number; splitting: boolean };
     const unlistenProgress = listen<ProgressEvent>("compress-progress", (e) => {
-      const { path, page, total, pass, passes } = e.payload;
+      const { path, page, total, pass, passes, splitting } = e.payload;
       const row = rows.find((r) => r.path === path);
-      if (row && row.job.state === "running") row.job = { ...row.job, page, total, pass, passes };
+      if (row && row.job.state === "running") row.job = { ...row.job, page, total, pass, passes, splitting };
     });
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       const p = event.payload;
@@ -522,44 +591,70 @@
             <span class="status warn">{kindLabel[row.kind]}</span>
           {:else if row.job.state === "queued"}
             <span class="status">รอคิว</span>
+          {:else if askingPassword === row.path}
+            <form class="status password" onsubmit={(e) => { e.preventDefault(); submitPassword(row); }}>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                type="password"
+                bind:value={passwordInput}
+                placeholder="รหัสผ่าน"
+                title="ใช้เปิดไฟล์เท่านั้น ไม่บันทึกไว้ · ไฟล์ที่บีบแล้วจะไม่มีรหัสผ่าน"
+                aria-label={`รหัสผ่านของ ${row.name}`}
+                autofocus
+                onkeydown={(e) => e.key === "Escape" && (askingPassword = null)}
+              />
+              <button class="ghost small" type="submit" disabled={!passwordInput}>เปิด</button>
+            </form>
           {:else if row.job.state === "running"}
-            {@const splitting = row.job.mode.kind === "target" && row.job.mode.split && row.job.pass > 1 && row.job.pass === row.job.passes}
             <span class="status">
-              {#if splitting}กำลังแบ่ง…{:else if row.job.pass > 1}รอบ {row.job.pass}{/if}
+              {#if row.job.splitting}กำลังแบ่ง…{:else if row.job.pass > 1}รอบ {row.job.pass}{/if}
               <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
             </span>
           {:else if row.job.state === "done" && row.job.outcome.kind === "split" && result}
             {@const o = row.job.outcome}
             {@const over = o.parts.filter((p) => p.over).length}
+            {@const bad = over > 0 || o.repaired}
             <button
               class="status link"
-              class:ok={over === 0}
-              class:warn={over > 0}
-              title={(over > 0 ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") + partsTitle(o)}
+              class:ok={!bad}
+              class:warn={bad}
+              title={(o.repaired ? `${REPAIRED}\n` : "") +
+                (over > 0 && o.target !== null ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") +
+                partsTitle(o)}
               onclick={() => revealItemInDir(result.output)}
             >
-              {o.parts.length} ไฟล์ {over > 0 ? "⚠" : "✓"}
+              {o.parts.length} ไฟล์ {bad ? "⚠" : "✓"}
             </button>
-          {:else if row.job.state === "done" && result}
-            {@const missed = row.job.outcome.kind === "targetMissed"}
+          {:else if row.job.state === "done" && result && (row.job.outcome.kind === "compressed" || row.job.outcome.kind === "targetMissed")}
+            {@const o = row.job.outcome}
+            {@const missed = o.kind === "targetMissed"}
             <button
               class="status link"
-              class:ok={!missed}
-              class:warn={missed}
-              title={missed
-                ? `บีบไม่ถึง ${formatSize(mode.kind === "target" ? mode.bytes : 0)} ได้เล็กสุดเท่านี้ · คลิกเพื่อแสดงไฟล์ในโฟลเดอร์`
-                : "แสดงไฟล์ในโฟลเดอร์"}
+              class:ok={!missed && !o.repaired}
+              class:warn={missed || o.repaired}
+              title={(o.repaired ? `${REPAIRED}\n` : "") +
+                (o.kind === "targetMissed"
+                  ? `บีบไม่ถึง ${formatSize(o.target)} ได้เล็กสุดเท่านี้ · คลิกเพื่อแสดงไฟล์ในโฟลเดอร์`
+                  : "แสดงไฟล์ในโฟลเดอร์")}
               onclick={() => revealItemInDir(result.output)}
             >
               {percent(result.original, result.compressed)}
-              {missed ? "⚠" : "✓"}
+              {missed || o.repaired ? "⚠" : "✓"}
             </button>
           {:else if row.job.state === "done" && row.job.outcome.kind === "alreadySmall"}
             <span class="status" title="ไฟล์เล็กกว่าขนาดที่กำหนดอยู่แล้ว จึงไม่ได้บีบ">เล็กพออยู่แล้ว</span>
           {:else if row.job.state === "done"}
             <span class="status" title="ผลลัพธ์ไม่เล็กกว่าต้นฉบับ จึงเก็บไฟล์เดิมไว้">บีบเพิ่มไม่ได้</span>
+          {:else if row.job.state === "failed" && needsPassword(row.job.error)}
+            <button class="status link warn" title="คลิกเพื่อใส่รหัสผ่าน" onclick={() => askPassword(row)}>
+              🔒 {errorLabel[row.job.error.kind]}
+            </button>
           {:else if row.job.state === "failed"}
             <span class="status warn" title={row.job.error.detail ?? ""}>{errorLabel[row.job.error.kind]}</span>
+          {:else if row.est?.state === "failed" && row.est.key === estKey && needsPassword(row.est.error)}
+            <button class="status link warn" title="คลิกเพื่อใส่รหัสผ่าน" onclick={() => askPassword(row)}>
+              🔒 {errorLabel[row.est.error.kind]}
+            </button>
           {:else}
             {@const cell = estimateCell(row)}
             <span class="status {cell.tone ?? ''}" title={cell.title}>{cell.text}</span>
@@ -663,6 +758,22 @@
               <option value="high">บีบมาก (ได้ไฟล์น้อยลง)</option>
             </select>
           </label>
+        </section>
+
+        <section>
+          <h2>แบ่งตามจำนวนหน้า</h2>
+          <label class="setting">
+            <input type="checkbox" bind:checked={pageLimit} />
+            แบ่งไฟล์ที่มีหน้ามากเป็นหลายไฟล์
+          </label>
+          <label class="row" class:disabled={!pageLimit} class:invalid={pageLimit && !pagesValid}>
+            <span>ไฟล์ละไม่เกิน</span>
+            <input type="number" min="1" step="1" bind:value={pagesPerPart} disabled={!pageLimit} />
+            <span class="unit">หน้า</span>
+          </label>
+          <p class="note">
+            ใช้ได้กับทุกระดับการบีบ · ถ้าเลือก "ไม่เกินขนาดที่กำหนด" แบบแบ่งไฟล์ด้วย แต่ละไฟล์จะไม่เกินทั้งขนาดและจำนวนหน้า
+          </p>
         </section>
 
         <section>
@@ -888,6 +999,18 @@
   }
   .status.warn {
     color: var(--warn);
+  }
+  .password {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .password input {
+    width: 120px;
+    font: inherit;
+    padding: 2px 6px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
   }
   .status.muted {
     color: var(--muted);
