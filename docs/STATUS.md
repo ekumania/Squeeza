@@ -238,7 +238,7 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 |---|---|---|
 | 1.0.0 | `b95df22` | ตัวแรกที่แจก (ส่ง zip ให้เพื่อนโดยตรง ไม่ได้ขึ้น Releases) |
 | 1.1.0 | `dabc48f` (tag `v1.1.0`) | ภาษาอังกฤษ/ไทย, Release แรกบน GitHub |
-| 1.1.1 | (ยังไม่ติด tag / ยังไม่ขึ้น Release) | บีบไฟล์ที่เล็กกว่าขนาดที่ตั้งในโหมดแบ่งไฟล์ |
+| 1.1.1 | `d1399b2` (tag `v1.1.1`) | บีบไฟล์ที่เล็กกว่าขนาดที่ตั้งในโหมดแบ่งไฟล์ |
 
 - repo `ekumania/Squeeza` เปลี่ยนเป็น **public** แล้ว ใครก็โหลดได้ไม่ต้องล็อกอิน
   GitHub แนบ Source code (zip/tar.gz) ให้เองทุก Release ตรงตามเงื่อนไข AGPL
