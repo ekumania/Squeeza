@@ -22,8 +22,8 @@ Planned: custom DPI and JPEG quality, more settings (output folder, quality when
 
 Squeeza needs Windows 10 or 11 with the Microsoft Edge WebView2 runtime, which Windows 10 and 11 normally already have.
 
-- **64-bit Windows**: `Squeeza_<version>_x64-setup.exe`, or the `x64-portable.zip`
-- **32-bit Windows**: `Squeeza_<version>_x86-setup.exe`, or the `x86-portable.zip`. These also run on 64-bit Windows.
+- **64-bit Windows**: `Squeeza-<version>-x64-portable.zip` (or `Squeeza_<version>_x64-setup.exe`)
+- **32-bit Windows**: `Squeeza-<version>-x86-portable.zip` (or `Squeeza_<version>_x86-setup.exe`). These also run on 64-bit Windows.
 
 For the portable zip, unzip it anywhere and run `Squeeza.exe`. Keep the `gs` folder next to it. The installers are not signed yet, so Windows SmartScreen may warn: choose **More info**, then **Run anyway**.
 
@@ -58,7 +58,21 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 The script downloads Ghostscript from Artifex's GitHub releases, checks it, and
 puts it in `src-tauri/binaries/gs-x64/` (not committed) with the Visual C++
 runtime DLLs it needs and its license. The installer copies that folder to
-`gs\`; for a portable copy, put the folder next to `Squeeza.exe` as `gs`.
+`gs\`.
+
+Without 7-Zip, on a Windows PC that has Ghostscript 10.08.1 installed, add
+`--from-installed`: the script then copies that install and the Visual C++
+runtime from Windows' system folder instead of downloading anything.
+
+### Portable build
+
+```powershell
+python scripts/fetch-ghostscript-windows.py x64 --from-installed   # or without the flag, to download
+pwsh scripts/build-portable.ps1                                    # -Arch x86 for 32-bit
+```
+
+This makes `dist/Squeeza-<version>-x64-portable/` (`Squeeza.exe`, the `gs`
+folder, `LICENSE.txt`, `README.txt`) and a zip of it, about 16 MB.
 
 ## License
 

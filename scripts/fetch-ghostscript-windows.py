@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Download Ghostscript for Windows and lay it out for bundling with Squeeza.
+r"""Download Ghostscript for Windows and lay it out for bundling with Squeeza.
 
     python3 scripts/fetch-ghostscript-windows.py x64   # or x86
+    python3 scripts/fetch-ghostscript-windows.py x64 --from-installed
 
 Makes src-tauri/binaries/gs-<arch>/ with the console program, its DLL, the
 Visual C++ runtime DLLs it needs (taken from the redistributable inside the
@@ -10,6 +11,11 @@ and a note on where its source is. Ghostscript's Windows build carries its
 fonts and init files inside the DLL, so nothing else is needed.
 
 Needs 7z (p7zip-full). The download is checked against Artifex's SHA-512.
+
+--from-installed (Windows only) downloads nothing and needs no 7z: it copies
+Ghostscript from an install of this same version (C:\Program Files\gs\gs<ver>
+for x64, C:\Program Files (x86)\gs\gs<ver> for x86, or the folder given
+after the flag) and the Visual C++ runtime from Windows' own system folder.
 """
 import hashlib, os, shutil, struct, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
@@ -98,11 +104,54 @@ def runtime_dlls(redist, arch, work):
     return found
 
 
+def from_installed(name, arch, dest, where):
+    """Lays out `dest` from an installed Ghostscript and Windows' runtime DLLs."""
+    bits = arch["bits"]
+    if where is None:
+        programs = os.environ.get("ProgramFiles" if name == "x64" else "ProgramFiles(x86)", "")
+        where = Path(programs) / "gs" / f"gs{VERSION}"
+    where = Path(where)
+    exe = where / "bin" / f"gswin{bits}c.exe"
+    if not exe.is_file():
+        sys.exit(f"no Ghostscript {VERSION} ({name}) at {where}")
+    version = subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip()
+    if version != VERSION:
+        sys.exit(f"{exe} is Ghostscript {version or '?'}, not {VERSION}")
+    # On 64-bit Windows, 32-bit system DLLs live in SysWOW64.
+    windir = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    system = windir / ("System32" if name == "x64" else "SysWOW64")
+    dlls = {}
+    for w in arch["runtime"]:
+        f = system / w
+        if not f.is_file() or machine(f) != arch["machine"]:
+            sys.exit(f"{f}: not found, or not a {name} DLL (is the Visual C++ runtime installed?)")
+        dlls[w] = f
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    for f in [f"gswin{bits}c.exe", f"gsdll{bits}.dll"]:
+        shutil.copy2(where / "bin" / f, dest / f)
+    for w, f in dlls.items():
+        shutil.copy2(f, dest / w)
+    shutil.copy2(where / "doc" / "COPYING", dest / "COPYING")
+    (dest / "README-Ghostscript.txt").write_text(
+        NOTICE.replace("redistributed from the Visual C++\nRedistributable that comes inside Ghostscript's own installer.",
+                       "redistributed from the Visual C++\nRedistributable installed on the build machine."),
+        newline="\r\n")
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ARCHES:
+    args = sys.argv[1:]
+    if not args or args[0] not in ARCHES or (len(args) > 1 and args[1] != "--from-installed") or len(args) > 3:
         sys.exit(__doc__)
-    name, arch = sys.argv[1], ARCHES[sys.argv[1]]
+    name, arch = args[0], ARCHES[args[0]]
     dest = Path(__file__).resolve().parent.parent / "src-tauri" / "binaries" / f"gs-{name}"
+    if len(args) > 1:
+        from_installed(name, arch, dest, args[2] if len(args) > 2 else None)
+        for f in sorted(dest.iterdir()):
+            print(f"  {f.relative_to(dest.parent.parent.parent)}  {f.stat().st_size:,}")
+        return
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         installer = tmp / arch["installer"]

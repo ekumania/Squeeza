@@ -1,6 +1,6 @@
 # Squeeza: ทำอะไรไปแล้ว และต้องทำอะไรต่อ
 
-อัปเดตล่าสุด: 18 ธ.ค. 2026 (ขั้นที่ 5: กรณีพิเศษ และไอคอนแอป)
+อัปเดตล่าสุด: 18 ธ.ค. 2026 (ขั้นที่ 6: ตัวแจกแบบ portable)
 
 ไฟล์นี้รวม `plan-step-3.md` และ `todo.md` เดิมไว้ที่เดียว ใช้เป็นจุดเริ่มเมื่อจะทำต่อ
 ไม่ว่าจะเป็นเครื่องไหน หรือ session ใหม่ของ Claude Code
@@ -38,8 +38,8 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 
 - 32-bit ใช้ `x86` แทน `x64` ทั้งสองบรรทัด
 - ไฟล์ติดตั้งจะอยู่ใน `src-tauri/target/release/bundle/nsis/`
-- ทำ portable: เอา `Squeeza.exe` + `WebView2Loader.dll` + โฟลเดอร์ `binaries/gs-x64` (เปลี่ยนชื่อเป็น `gs`)
-  ใส่โฟลเดอร์เดียวกันแล้ว zip
+- ทำ portable: `pwsh scripts/build-portable.ps1` (ดูขั้นที่ 6)
+  - build ด้วย MinGW ต้องใส่ `WebView2Loader.dll` เพิ่ม ส่วน build ด้วย MSVC บน Windows ไม่ต้อง (ฝังใน exe แล้ว)
 - build ที่ส่งให้ลองครั้งก่อนทำด้วย MinGW บน Linux
   (`--target x86_64-pc-windows-gnu` / `i686-pc-windows-gnu`, `--bundles nsis`)
   บน Windows ใช้คำสั่งข้างบนได้เลย
@@ -189,6 +189,19 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 - ทดลองในแอปแล้ว: ไฟล์ zip ปลอม, ไฟล์เสีย, ไฟล์ติดรหัส (ขึ้นช่องใส่รหัส) และแบ่งไฟล์ 120 หน้าเป็น 3 ไฟล์
   - ยังไม่ได้ลองใส่รหัสผ่านจริงในแอป (ทดสอบแค่ใน `unlock.rs`)
 
+### ขั้นที่ 6: ตัวแจกแบบ portable
+
+- `scripts/build-portable.ps1 [-Arch x64|x86]`: build เฉพาะโปรแกรม (`tauri build --no-bundle`)
+  แล้วจัดโฟลเดอร์ `dist/Squeeza-<version>-<arch>-portable/` พร้อม zip (`dist/` ไม่ commit)
+  - ในโฟลเดอร์: `Squeeza.exe`, `gs\` (Ghostscript + Visual C++ runtime), `LICENSE.txt`, `README.txt` (อังกฤษ/ไทย)
+  - ต้องมี `src-tauri/binaries/gs-<arch>/` ก่อน
+- `fetch-ghostscript-windows.py x64 --from-installed`: ไม่ต้องใช้ 7z และไม่ดาวน์โหลด
+  คัดลอกจาก Ghostscript 10.08.1 ที่ติดตั้งในเครื่อง (ตรวจเวอร์ชันให้) และ runtime DLL จาก `System32`/`SysWOW64`
+- ลองแล้ว (x64): แตก zip ไปไว้ในโฟลเดอร์ชื่อไทย เปิดแอปได้ หน้าตั้งค่าแสดง Ghostscript จาก `gs\` ข้าง exe
+  ประเมินและบีบไฟล์ได้ zip ใหญ่ 15.9 MB
+  - ยังไม่ได้ลองบนเครื่องที่ไม่มี Ghostscript และ Visual C++ runtime ติดตั้งอยู่
+  - ยังไม่ได้ build x86 บนเครื่องนี้ (ต้อง `rustup target add i686-pc-windows-msvc` ก่อน)
+- ค่าตั้งของแอปยังเก็บใน `%LOCALAPPDATA%\com.ekumania.squeeza` ไม่ได้อยู่ข้าง exe
 ## ต้องทำต่อ
 
 ### การแจกจ่ายและ build

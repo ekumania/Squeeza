@@ -12,3 +12,6 @@ vite.config.ts.timestamp-*
 # Ghostscript binaries are downloaded at build time, never committed
 /src-tauri/binaries/
 
+
+# Portable builds (scripts/build-portable.ps1)
+/dist/
