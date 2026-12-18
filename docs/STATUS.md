@@ -204,7 +204,21 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
   - redistributable 32-bit ที่มากับ gs มี Windows Update package (KB2999226, UCRT ของ Windows เก่า) ไฟล์นับหมื่น
     script จึงข้าม cab ที่มี `WSUSSCAN.cab` ไม่แตกต่อ (ก่อนแก้ แตกวนไปเรื่อยๆ ไม่จบ)
   - ลองแล้ว: exe เป็น 32-bit จริง ใช้ `gs\` ของตัวเอง บีบไฟล์ได้ zip ใหญ่ 15.1 MB
-  - ปุ่มเลือก Ghostscript เองเปลี่ยนข้อความเป็น `gswin64c.exe / gswin32c.exe`- ค่าตั้งของแอปยังเก็บใน `%LOCALAPPDATA%\com.ekumania.squeeza` ไม่ได้อยู่ข้าง exe
+  - ปุ่มเลือก Ghostscript เองเปลี่ยนข้อความเป็น `gswin64c.exe / gswin32c.exe`
+- ค่าตั้งของแอปยังเก็บใน `%LOCALAPPDATA%\com.ekumania.squeeza` ไม่ได้อยู่ข้าง exe
+- เพื่อนลองตัว x86 บนเครื่องที่ไม่มี Ghostscript ติดตั้ง ใช้ได้ดี (หลังออก 1.0.0)
+
+### เวอร์ชัน 1.1.0: ภาษาอังกฤษ/ไทย
+
+- ภาษาอังกฤษเป็นค่าเริ่มต้น ปุ่ม EN / TH อยู่ซ้ายของปุ่มตั้งค่า กดสลับได้ทันที ไม่ต้องเปิดแอปใหม่
+  - จำภาษาที่เลือกไว้ใน `localStorage` (key `lang`) และตั้ง `<html lang>` ตาม
+- ข้อความทั้งหมดอยู่ใน `src/lib/i18n.ts`: ตาราง `en` กับ `th` (TypeScript บังคับให้ key ตรงกัน)
+  - ข้อความที่มีตัวเลขเป็นฟังก์ชัน เช่น `files(n)` ภาษาอังกฤษแยกเอกพจน์/พหูพจน์
+  - เพิ่มข้อความใหม่ในหน้าแอป ต้องเพิ่มทั้งสองตาราง ไม่อย่างนั้น `npm run check` ไม่ผ่าน
+- ลองแล้ว (x64 portable): เปิดครั้งแรกเป็นอังกฤษ สลับเป็นไทยแล้วปิดเปิดใหม่ยังเป็นไทย
+  สลับตอนมีไฟล์ในรายการแล้วข้อความเปลี่ยนตาม หน้าตั้งค่าเปลี่ยนทั้งหน้า
+- ข้อความ error จาก Ghostscript (`detail`) ยังเป็นภาษาอังกฤษตามที่ Ghostscript ส่งมา
+
 ## ต้องทำต่อ
 
 ### การแจกจ่ายและ build
@@ -220,7 +234,7 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 - [ ] **Windows ARM64**: ยังไม่มี build (Ghostscript ไม่มีตัว ARM64 อย่างเป็นทางการ)
   - เครื่อง ARM ใช้ตัว x64 หรือ x86 ผ่าน emulation ได้
 - [ ] **อัปเดตอัตโนมัติ** (Tauri updater)
-- [x] **เลขเวอร์ชัน**: 1.0.0 (ตั้งใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน)
+- [x] **เลขเวอร์ชัน**: ตอนนี้ 1.1.0 (1.0.0 คือตัวแรกที่แจก; ตั้งใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน)
   - ชื่อ zip เอามาจาก `tauri.conf.json` และหน้าตั้งค่าแสดงเวอร์ชันด้วย `getVersion()` จากที่เดียวกัน
 
 ### เก็บกวาดเล็กๆ

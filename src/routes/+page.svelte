@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { getVersion } from "@tauri-apps/api/app";
+  import { strings, type Lang } from "$lib/i18n";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -77,7 +78,7 @@
   const DEFAULT_WORKERS = Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
   const MAX_WORKERS = 8;
   const DEFAULT_SUFFIX = "_compressed";
-  const levelName: Record<Level, string> = { low: "บีบน้อย", medium: "บีบกลาง", high: "บีบมาก" };
+
   const isWindows = navigator.userAgent.includes("Windows");
 
   /// A number setting from localStorage, or `fallback` when missing or not a number.
@@ -108,7 +109,11 @@
   let passwordInput = $state("");
   /// Ghostscript picked by hand ("" = the one Squeeza finds by itself).
   let gsChosen = $state(localStorage.getItem("gsChosen") ?? "");
+  /// A file picked as Ghostscript that turned out not to be one.
   let gsError = $state<string | null>(null);
+  /// The language of the app: English unless Thai was chosen.
+  let lang = $state<Lang>(localStorage.getItem("lang") === "th" ? "th" : "en");
+  const t = $derived(strings[lang]);
   /// Squeeza's own version, from tauri.conf.json.
   let appVersion = $state("");
   /// Workers taking files off the queue right now.
@@ -118,6 +123,10 @@
   let gs = $state<GsInfo | null | undefined>(undefined);
   const gsPath = $derived(gs === undefined ? undefined : (gs?.path ?? null));
 
+  $effect(() => localStorage.setItem("lang", lang));
+  $effect(() => {
+    document.documentElement.lang = lang;
+  });
   $effect(() => localStorage.setItem("recursive", String(recursive)));
   $effect(() => localStorage.setItem("choice", choice));
   $effect(() => localStorage.setItem("targetMb", String(targetMb)));
@@ -144,13 +153,13 @@
   /// Whatever blocks Start besides an empty list, as a reason to show.
   const blocker = $derived(
     !gsPath
-      ? "ไม่พบ Ghostscript"
+      ? t.noGs
       : choice === "target" && !targetValid
-        ? "ขนาดเป้าหมายต้องอย่างน้อย 0.05 MB"
+        ? t.targetTooSmall
         : choice === "custom" && !customValid
-          ? "ค่าที่กำหนดเองไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
+          ? t.customInvalid
           : !outputValid
-            ? "ต้องมีคำต่อท้ายชื่อไฟล์ เมื่อบันทึกไว้ข้างไฟล์ต้นฉบับ (ดูในหน้าตั้งค่า)"
+            ? t.suffixNeeded
             : null,
   );
   const mode = $derived<Mode>(
@@ -254,35 +263,35 @@
 
   function estimateCell(row: Row): Cell {
     const est = row.est;
-    if (choice === "custom" && !customValid) return { text: "ค่าที่กำหนดเองไม่ถูกต้อง", tone: "warn" };
-    if (!est || est.state === "pending" || est.key !== estKey) return { text: "กำลังประเมิน…", tone: "muted" };
-    if (est.state === "failed") return { text: errorLabel[est.error.kind], tone: "warn", title: est.error.detail };
+    if (choice === "custom" && !customValid) return { text: t.customInvalidShort, tone: "warn" };
+    if (!est || est.state === "pending" || est.key !== estKey) return { text: t.estimating, tone: "muted" };
+    if (est.state === "failed") return { text: t.errors[est.error.kind], tone: "warn", title: est.error.detail };
     const v = est.value;
     const notes = [
-      v.pages !== null ? `${v.pages} หน้า` + (v.scannedPages ? ` · สแกน ${v.scannedPages} หน้า` : "") : null,
-      v.jbig2 ? "ภาพขาวดำในไฟล์บีบแบบ JBIG2 มาแล้ว อาจลดได้น้อย" : null,
-      v.exact ? null : "ประมาณจากการบีบตัวอย่างบางหน้า",
+      v.pages !== null ? t.pages(v.pages) + (v.scannedPages ? t.scanned(v.scannedPages) : "") : null,
+      v.jbig2 ? t.jbig2 : null,
+      v.exact ? null : t.sampled,
     ].filter(Boolean);
     const title = notes.join("\n");
     const about = v.exact ? "" : "~";
     if (mode.kind === "target") {
-      if (v.original <= mode.bytes) return { text: "เล็กพออยู่แล้ว", tone: "muted", title };
+      if (v.original <= mode.bytes) return { text: t.alreadySmall, tone: "muted", title };
       const plan = mode.split ? splitPlan(v, mode.bytes) : null;
       if (plan !== null) {
-        const level = levelName[mode.splitLevel];
+        const level = t.levels[mode.splitLevel];
         const how = plan.medium
-          ? `${level}รอบเดียวได้ ~${formatSize(plan.size)}`
-          : `มีหน้าที่${level}แล้วยังใหญ่เกินไฟล์ละ ${formatSize(mode.bytes)} จึงบีบแรงสุด ได้ ~${formatSize(plan.size)}`;
+          ? t.onePass(level, formatSize(plan.size))
+          : t.strongest(level, formatSize(mode.bytes), formatSize(plan.size));
         if (plan.parts === 1) {
-          return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title: [how, title].filter(Boolean).join("\n") };
+          return { text: t.fits(formatSize(mode.bytes)), tone: "ok", title: [how, title].filter(Boolean).join("\n") };
         }
-        const why = `${how} จึงแบ่งเป็นไฟล์ละไม่เกิน ${formatSize(mode.bytes)}`;
-        return { text: `แบ่ง ~${plan.parts} ไฟล์ ✂`, title: [why, title].filter(Boolean).join("\n") };
+        const why = t.splitWhy(how, formatSize(mode.bytes));
+        return { text: t.splitInto(plan.parts), title: [why, title].filter(Boolean).join("\n") };
       }
-      if (v.estimated <= mode.bytes) return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title };
-      return { text: `เล็กสุด ~${formatSize(v.estimated)} ⚠`, tone: "warn", title };
+      if (v.estimated <= mode.bytes) return { text: t.fits(formatSize(mode.bytes)), tone: "ok", title };
+      return { text: t.smallest(formatSize(v.estimated)), tone: "warn", title };
     }
-    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: "ลดได้น้อย", tone: "muted", title };
+    if (v.estimated >= v.original * (1 - LITTLE_GAIN)) return { text: t.littleGain, tone: "muted", title };
     return { text: `${about}${formatSize(v.estimated)} ${percent(v.original, v.estimated)}`, title };
   }
 
@@ -297,13 +306,12 @@
   /// One line per part, for the tooltip of a split file.
   function partsTitle(o: Extract<Outcome, { kind: "split" }>): string {
     const lines = o.parts.map((p, i) => {
-      const pages = p.pages[0] === p.pages[1] ? `หน้า ${p.pages[0]}` : `หน้า ${p.pages[0]}–${p.pages[1]}`;
-      return `ไฟล์ที่ ${i + 1}: ${pages} · ${formatSize(p.size)}${p.over ? " ⚠ หน้าเดียวก็เกินขนาด" : ""}`;
+      const pages = p.pages[0] === p.pages[1] ? t.page(p.pages[0]) : t.pageRange(p.pages[0], p.pages[1]);
+      return t.partLine(i + 1, pages, formatSize(p.size), p.over);
     });
-    return [`แบ่งเป็นไฟล์ละไม่เกิน ${formatSize(o.target)}`, ...lines, "คลิกเพื่อแสดงไฟล์ในโฟลเดอร์"].join("\n");
+    return [t.splitHeader(formatSize(o.target)), ...lines, t.clickToShow].join("\n");
   }
 
-  const REPAIRED = "⚠ ไฟล์ต้นฉบับเสียบางส่วน Ghostscript ซ่อมเท่าที่ทำได้ ควรเปิดดูว่าเนื้อหาครบ";
 
   /// Errors that a password could fix.
   const needsPassword = (e: EngineError) => e.kind === "passwordProtected" || e.kind === "wrongPassword";
@@ -412,16 +420,6 @@
     return `-${Math.round((1 - after / before) * 100)}%`;
   }
 
-  const errorLabel: Record<EngineError["kind"], string> = {
-    ghostscriptNotFound: "ไม่พบ Ghostscript",
-    passwordProtected: "ไฟล์ติดรหัสผ่าน",
-    wrongPassword: "รหัสผ่านไม่ถูกต้อง",
-    damaged: "ไฟล์เสีย อ่านไม่ได้",
-    notPdf: "ไม่ใช่ไฟล์ PDF",
-    cancelled: "ยกเลิกแล้ว",
-    ghostscript: "บีบไม่สำเร็จ",
-    io: "อ่าน/เขียนไฟล์ไม่ได้",
-  };
 
   async function addPaths(paths: string[]) {
     if (paths.length === 0) return;
@@ -459,11 +457,6 @@
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  const kindLabel: Record<FileKind, string> = {
-    pdf: "รอประเมิน",
-    notPdf: "ไม่ใช่ PDF",
-    unreadable: "เปิดไฟล์ไม่ได้",
-  };
 
   /// Uses the Ghostscript at `path` ("" = the one found by itself) and refreshes `gs`.
   async function useGhostscript(path: string) {
@@ -472,7 +465,7 @@
       gsChosen = path;
       gsError = null;
     } catch {
-      gsError = `ไฟล์นี้ไม่ใช่ Ghostscript ที่ใช้งานได้: ${path}`;
+      gsError = path;
       gs = await invoke<GsInfo | null>("ghostscript_info");
     }
   }
@@ -522,7 +515,15 @@
 <main>
   <header>
     <h1>Squeeza</h1>
-    <button class="icon" aria-label="ตั้งค่า" title="ตั้งค่า" onclick={() => (showSettings = true)}>
+    <button
+      class="lang"
+      aria-label={t.langButton}
+      title={t.langButton}
+      onclick={() => (lang = lang === "en" ? "th" : "en")}
+    >
+      <span class:on={lang === "en"}>EN</span><span class="sep">/</span><span class:on={lang === "th"}>TH</span>
+    </button>
+    <button class="icon" aria-label={t.settings} title={t.settings} onclick={() => (showSettings = true)}>
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3" />
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
@@ -532,8 +533,8 @@
 
   {#if gsPath === null}
     <p class="banner">
-      ไม่พบ Ghostscript จึงยังบีบอัดไม่ได้ ติดตั้งจาก ghostscript.com แล้วเปิดแอปใหม่
-      หรือ <button class="inline" onclick={() => (showSettings = true)}>เลือกไฟล์ Ghostscript เอง</button>
+      {t.bannerText}
+      {t.bannerOr} <button class="inline" onclick={() => (showSettings = true)}>{t.bannerPick}</button>
     </p>
   {/if}
 
@@ -542,8 +543,8 @@
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
       <path d="M14 2v6h6M12 18v-6M9 15l3 3 3-3" />
     </svg>
-    <span class="title">{rows.length ? "ลากไฟล์ PDF มาเพิ่มได้" : "ลากไฟล์ PDF มาวาง"}</span>
-    {#if !rows.length}<span class="hint">หรือคลิกเพื่อเลือกไฟล์ · วางได้หลายไฟล์และทั้งโฟลเดอร์</span>{/if}
+    <span class="title">{rows.length ? t.dropMore : t.dropFirst}</span>
+    {#if !rows.length}<span class="hint">{t.dropHint}</span>{/if}
   </button>
 
   {#if rows.length}
@@ -556,7 +557,7 @@
             bind:checked={row.selected}
             onchange={() => (row.touched = true)}
             disabled={row.kind !== "pdf" || busy(row)}
-            aria-label={`เลือก ${row.name}`}
+            aria-label={t.select(row.name)}
           />
           <span class="name" title={row.path}>{row.name}</span>
           <span class="size">
@@ -567,26 +568,26 @@
             {/if}
           </span>
           {#if row.kind !== "pdf"}
-            <span class="status warn">{kindLabel[row.kind]}</span>
+            <span class="status warn">{t.kinds[row.kind]}</span>
           {:else if row.job.state === "queued"}
-            <span class="status">รอคิว</span>
+            <span class="status">{t.queued}</span>
           {:else if askingPassword === row.path}
             <form class="status password" onsubmit={(e) => { e.preventDefault(); submitPassword(row); }}>
               <!-- svelte-ignore a11y_autofocus -->
               <input
                 type="password"
                 bind:value={passwordInput}
-                placeholder="รหัสผ่าน"
-                title="ใช้เปิดไฟล์เท่านั้น ไม่บันทึกไว้ · ไฟล์ที่บีบแล้วจะไม่มีรหัสผ่าน"
-                aria-label={`รหัสผ่านของ ${row.name}`}
+                placeholder={t.password}
+                title={t.passwordTitle}
+                aria-label={t.passwordFor(row.name)}
                 autofocus
                 onkeydown={(e) => e.key === "Escape" && (askingPassword = null)}
               />
-              <button class="ghost small" type="submit" disabled={!passwordInput}>เปิด</button>
+              <button class="ghost small" type="submit" disabled={!passwordInput}>{t.open}</button>
             </form>
           {:else if row.job.state === "running"}
             <span class="status">
-              {#if row.job.splitting}กำลังแบ่ง…{:else if row.job.pass > 1}รอบ {row.job.pass}{/if}
+              {#if row.job.splitting}{t.splitting}{:else if row.job.pass > 1}{t.pass(row.job.pass)}{/if}
               <progress max={row.job.total ?? 1} value={row.job.total ? row.job.page : undefined}></progress>
             </span>
           {:else if row.job.state === "done" && row.job.outcome.kind === "split" && result}
@@ -597,12 +598,12 @@
               class="status link"
               class:ok={!bad}
               class:warn={bad}
-              title={(o.repaired ? `${REPAIRED}\n` : "") +
-                (over > 0 ? `${over} ไฟล์เกิน ${formatSize(o.target)} เพราะหน้าเดียวก็ใหญ่กว่านั้น\n` : "") +
+              title={(o.repaired ? `${t.repaired}\n` : "") +
+                (over > 0 ? t.overTitle(over, formatSize(o.target)) : "") +
                 partsTitle(o)}
               onclick={() => revealItemInDir(result.output)}
             >
-              {o.parts.length} ไฟล์ {bad ? "⚠" : "✓"}
+              {t.files(o.parts.length)} {bad ? "⚠" : "✓"}
             </button>
           {:else if row.job.state === "done" && result && (row.job.outcome.kind === "compressed" || row.job.outcome.kind === "targetMissed")}
             {@const o = row.job.outcome}
@@ -611,28 +612,28 @@
               class="status link"
               class:ok={!missed && !o.repaired}
               class:warn={missed || o.repaired}
-              title={(o.repaired ? `${REPAIRED}\n` : "") +
+              title={(o.repaired ? `${t.repaired}\n` : "") +
                 (o.kind === "targetMissed"
-                  ? `บีบไม่ถึง ${formatSize(o.target)} ได้เล็กสุดเท่านี้ · คลิกเพื่อแสดงไฟล์ในโฟลเดอร์`
-                  : "แสดงไฟล์ในโฟลเดอร์")}
+                  ? t.missedTitle(formatSize(o.target))
+                  : t.showInFolder)}
               onclick={() => revealItemInDir(result.output)}
             >
               {percent(result.original, result.compressed)}
               {missed || o.repaired ? "⚠" : "✓"}
             </button>
           {:else if row.job.state === "done" && row.job.outcome.kind === "alreadySmall"}
-            <span class="status" title="ไฟล์เล็กกว่าขนาดที่กำหนดอยู่แล้ว จึงไม่ได้บีบ">เล็กพออยู่แล้ว</span>
+            <span class="status" title={t.alreadySmallTitle}>{t.alreadySmall}</span>
           {:else if row.job.state === "done"}
-            <span class="status" title="ผลลัพธ์ไม่เล็กกว่าต้นฉบับ จึงเก็บไฟล์เดิมไว้">บีบเพิ่มไม่ได้</span>
+            <span class="status" title={t.noGainTitle}>{t.noGain}</span>
           {:else if row.job.state === "failed" && needsPassword(row.job.error)}
-            <button class="status link warn" title="คลิกเพื่อใส่รหัสผ่าน" onclick={() => askPassword(row)}>
-              🔒 {errorLabel[row.job.error.kind]}
+            <button class="status link warn" title={t.clickForPassword} onclick={() => askPassword(row)}>
+              🔒 {t.errors[row.job.error.kind]}
             </button>
           {:else if row.job.state === "failed"}
-            <span class="status warn" title={row.job.error.detail ?? ""}>{errorLabel[row.job.error.kind]}</span>
+            <span class="status warn" title={row.job.error.detail ?? ""}>{t.errors[row.job.error.kind]}</span>
           {:else if row.est?.state === "failed" && row.est.key === estKey && needsPassword(row.est.error)}
-            <button class="status link warn" title="คลิกเพื่อใส่รหัสผ่าน" onclick={() => askPassword(row)}>
-              🔒 {errorLabel[row.est.error.kind]}
+            <button class="status link warn" title={t.clickForPassword} onclick={() => askPassword(row)}>
+              🔒 {t.errors[row.est.error.kind]}
             </button>
           {:else}
             {@const cell = estimateCell(row)}
@@ -640,7 +641,7 @@
           {/if}
           <button
             class="icon small"
-            aria-label={busy(row) ? `ยกเลิก ${row.name}` : `เอา ${row.name} ออก`}
+            aria-label={busy(row) ? t.cancelFile(row.name) : t.removeFile(row.name)}
             onclick={() => remove(row)}>✕</button
           >
         </li>
@@ -651,99 +652,98 @@
     <footer class:wide={choice === "target"}>
       <span class="summary">
         {#if running}
-          กำลังบีบ {progress.finished}/{progress.total} ไฟล์
+          {t.compressing(progress.finished, progress.total)}
         {:else}
-          {selected.length} ไฟล์ · {formatSize(selectedBytes)}
+          {t.files(selected.length)} · {formatSize(selectedBytes)}
         {/if}
-        {#if saved > 0}&nbsp;· ลดไป {formatSize(saved)}{:else if expectedSaving > 0 && !running}&nbsp;· คาดว่าลดได้ ~{formatSize(expectedSaving)}{/if}
+        {#if saved > 0}&nbsp;· {t.saved(formatSize(saved))}{:else if expectedSaving > 0 && !running}&nbsp;· {t.expected(formatSize(expectedSaving))}{/if}
       </span>
       {#if running}
-        <button class="ghost" onclick={cancelAll}>ยกเลิกทั้งหมด</button>
+        <button class="ghost" onclick={cancelAll}>{t.cancelAll}</button>
       {:else}
-        <button class="ghost" onclick={clearAll}>ล้างรายการ</button>
+        <button class="ghost" onclick={clearAll}>{t.clearList}</button>
       {/if}
       {#if !running || todo.length > 0}
         <div class="mode">
-          <select bind:value={choice} aria-label="ระดับการบีบอัด">
-            <option value="low">บีบน้อย (คุณภาพสูง)</option>
-            <option value="medium">บีบกลาง</option>
-            <option value="high">บีบมาก (ไฟล์เล็กสุด)</option>
-            <option value="custom">กำหนดเอง ({customDpi} dpi, JPEG {customQuality})</option>
-            <option value="target">ไม่เกินขนาดที่กำหนด</option>
+          <select bind:value={choice} aria-label={t.levelLabel}>
+            <option value="low">{t.optLow}</option>
+            <option value="medium">{t.optMedium}</option>
+            <option value="high">{t.optHigh}</option>
+            <option value="custom">{t.optCustom(customDpi, customQuality)}</option>
+            <option value="target">{t.optTarget}</option>
           </select>
           {#if choice === "target"}
             <label class="target" class:invalid={!targetValid}>
-              <input type="number" min="0.05" step="0.5" bind:value={targetMb} aria-label="ขนาดเป้าหมาย (MB)" />
+              <input type="number" min="0.05" step="0.5" bind:value={targetMb} aria-label={t.targetLabel} />
               MB
             </label>
-            <label class="split" title={`ไฟล์ที่บีบแรงสุดแล้วยังเกินขนาด จะ${levelName[splitLevel]}แล้วแบ่งเป็นหลายไฟล์ ไฟล์ละไม่เกินขนาดนี้`}>
+            <label class="split" title={t.splitToggleTitle(t.levels[splitLevel])}>
               <input type="checkbox" bind:checked={split} />
-              แบ่งไฟล์ถ้าบีบไม่ถึง
+              {t.splitToggle}
             </label>
           {/if}
         </div>
         <button class="primary" disabled={todo.length === 0 || blocker !== null} title={blocker ?? undefined} onclick={start}>
-          {running ? "เพิ่มเข้าคิว" : "เริ่มบีบอัด"} ({todo.length} ไฟล์)
+          {running ? t.addToQueue : t.start} ({t.files(todo.length)})
         </button>
       {/if}
     </footer>
   {/if}
 
   {#if showSettings}
-    <div class="sheet" role="dialog" aria-modal="true" aria-label="ตั้งค่า">
+    <div class="sheet" role="dialog" aria-modal="true" aria-label={t.settings}>
       <header>
-        <h1>ตั้งค่า</h1>
-        <button class="icon" aria-label="ปิด" onclick={() => (showSettings = false)}>✕</button>
+        <h1>{t.settings}</h1>
+        <button class="icon" aria-label={t.close} onclick={() => (showSettings = false)}>✕</button>
       </header>
       <div class="sections">
         <section>
-          <h2>การเพิ่มไฟล์</h2>
+          <h2>{t.addingFiles}</h2>
           <label class="setting">
             <input type="checkbox" bind:checked={recursive} />
-            ค้นหา PDF ในโฟลเดอร์ย่อยด้วย เมื่อวางโฟลเดอร์
+            {t.recursive}
           </label>
         </section>
 
         <section>
-          <h2>คุณภาพแบบกำหนดเอง</h2>
-          <p class="note">ใช้เมื่อเลือก "กำหนดเอง" ที่แถบล่าง</p>
+          <h2>{t.customTitle}</h2>
+          <p class="note">{t.customNote}</p>
           <label class="row" class:invalid={!Number.isInteger(customDpi) || customDpi < 36 || customDpi > 600}>
-            <span>ความละเอียดภาพ</span>
+            <span>{t.imageRes}</span>
             <input type="number" min="36" max="600" step="1" bind:value={customDpi} />
             <span class="unit">dpi (36–600)</span>
           </label>
           <label class="row" class:invalid={!Number.isInteger(customQuality) || customQuality < 10 || customQuality > 100}>
-            <span>คุณภาพ JPEG</span>
+            <span>{t.jpegQuality}</span>
             <input type="range" min="10" max="100" step="1" bind:value={customQuality} />
             <span class="unit">{customQuality}</span>
           </label>
           <p class="note">
-            ภาพที่ละเอียดเกิน {customDpi} dpi จะถูกลดลงมา ส่วนภาพขาวดำ (เช่น สแกนตัวหนังสือ) ใช้ {Math.min(600, Math.max(300, customDpi * 2))} dpi
-            เพื่อให้ยังอ่านออก · ค่าในระดับสำเร็จรูป: บีบน้อย 300/90, บีบกลาง 150/75, บีบมาก 72/60
+            {t.customExplain(customDpi, Math.min(600, Math.max(300, customDpi * 2)))}
           </p>
         </section>
 
         <section>
-          <h2>ไม่เกินขนาดที่กำหนด</h2>
+          <h2>{t.targetTitle}</h2>
           <label class="setting">
             <input type="checkbox" bind:checked={split} />
-            แบ่งเป็นหลายไฟล์ ถ้าบีบแรงสุดแล้วยังเกินขนาด
+            {t.splitSetting}
           </label>
           <label class="row" class:disabled={!split}>
-            <span>คุณภาพของไฟล์ที่แบ่ง</span>
+            <span>{t.splitQuality}</span>
             <select bind:value={splitLevel} disabled={!split}>
-              <option value="low">บีบน้อย (คุณภาพสูง, ได้หลายไฟล์)</option>
-              <option value="medium">บีบกลาง</option>
-              <option value="high">บีบมาก (ได้ไฟล์น้อยลง)</option>
+              <option value="low">{t.splitLow}</option>
+              <option value="medium">{t.splitMedium}</option>
+              <option value="high">{t.splitHigh}</option>
             </select>
           </label>
         </section>
 
         <section>
-          <h2>ที่บันทึกไฟล์</h2>
+          <h2>{t.saveTitle}</h2>
           <label class="setting">
             <input type="radio" name="where" checked={outputFolder === ""} onchange={() => (outputFolder = "")} />
-            โฟลเดอร์เดียวกับไฟล์ต้นฉบับ
+            {t.sameFolder}
           </label>
           <div class="setting">
             <input
@@ -755,44 +755,43 @@
                 await pickOutputFolder();
                 radio.checked = outputFolder !== ""; // the dialog may have been cancelled
               }}
-              aria-label="โฟลเดอร์ที่เลือก"
+              aria-label={t.chosenFolder}
             />
             {#if outputFolder}
               <span class="path" title={outputFolder}>{outputFolder}</span>
             {:else}
-              <span>โฟลเดอร์ที่เลือก</span>
+              <span>{t.chosenFolder}</span>
             {/if}
-            <button class="ghost small" onclick={pickOutputFolder}>เลือก…</button>
+            <button class="ghost small" onclick={pickOutputFolder}>{t.choose}</button>
           </div>
           <label class="row" class:invalid={!outputValid}>
-            <span>คำต่อท้ายชื่อไฟล์</span>
+            <span>{t.suffixLabel}</span>
             <input type="text" bind:value={suffix} placeholder={DEFAULT_SUFFIX} spellcheck="false" />
             {#if suffix !== DEFAULT_SUFFIX}
-              <button class="ghost small" onclick={() => (suffix = DEFAULT_SUFFIX)}>ค่าเดิม</button>
+              <button class="ghost small" onclick={() => (suffix = DEFAULT_SUFFIX)}>{t.reset}</button>
             {/if}
           </label>
           <p class="note" class:warn={!outputValid}>
             {#if outputValid}
-              report.pdf → {outputExample} · ไม่เขียนทับไฟล์ที่มีอยู่ ถ้าชื่อซ้ำจะเติม (2)
+              {t.suffixOk(outputExample)}
             {:else}
-              ถ้าบันทึกไว้ข้างไฟล์ต้นฉบับ ต้องมีคำต่อท้าย ไม่อย่างนั้นชื่อจะซ้ำกับต้นฉบับ
+              {t.suffixMissing}
             {/if}
           </p>
         </section>
 
         <section>
-          <h2>การทำงาน</h2>
+          <h2>{t.workTitle}</h2>
           <label class="row" class:invalid={!workersValid}>
-            <span>บีบพร้อมกัน</span>
+            <span>{t.parallel}</span>
             <input type="number" min="1" max={MAX_WORKERS} step="1" bind:value={workers} />
-            <span class="unit">ไฟล์</span>
+            <span class="unit">{t.filesUnit}</span>
             {#if workers !== DEFAULT_WORKERS}
-              <button class="ghost small" onclick={() => (workers = DEFAULT_WORKERS)}>ค่าเดิม ({DEFAULT_WORKERS})</button>
+              <button class="ghost small" onclick={() => (workers = DEFAULT_WORKERS)}>{t.resetTo(DEFAULT_WORKERS)}</button>
             {/if}
           </label>
           <p class="note">
-            เครื่องนี้มี {navigator.hardwareConcurrency || "?"} คอร์ · ไฟล์ละ 1 คอร์ ใส่มากเกินไปเครื่องจะช้าลง
-            · มีผลกับไฟล์ที่เข้าคิวหลังจากนี้
+            {t.coresNote(navigator.hardwareConcurrency || "?")}
           </p>
         </section>
 
@@ -801,23 +800,23 @@
           {#if gs}
             <p class="path" title={gs.path}>{gs.path}</p>
             <p class="note">
-              {gs.version ? `เวอร์ชัน ${gs.version}` : "เปิดใช้ไม่ได้"} · {gs.chosen ? "เลือกเอง" : "หาเจอเอง"}
+              {gs.version ? t.gsVersion(gs.version) : t.gsUnusable} · {gs.chosen ? t.gsChosen : t.gsFound}
             </p>
           {:else if gs === null}
-            <p class="note warn">ไม่พบ Ghostscript</p>
+            <p class="note warn">{t.noGs}</p>
           {/if}
-          {#if gsError}<p class="note warn">{gsError}</p>{/if}
+          {#if gsError}<p class="note warn">{t.gsInvalid(gsError)}</p>{/if}
           <div class="setting">
             <button class="ghost small" onclick={pickGhostscript}>
-              เลือกไฟล์{isWindows ? " gswin64c.exe / gswin32c.exe" : " gs"} เอง…
+              {t.pickGs(isWindows ? "gswin64c.exe / gswin32c.exe" : "gs")}
             </button>
             {#if gsChosen}
-              <button class="ghost small" onclick={() => useGhostscript("")}>ใช้ตัวที่หาเจอเอง</button>
+              <button class="ghost small" onclick={() => useGhostscript("")}>{t.useFound}</button>
             {/if}
           </div>
         </section>
 
-        <p class="about">Squeeza {appVersion} · สัญญาอนุญาต AGPL-3.0</p>
+        <p class="about">{t.about(appVersion)}</p>
       </div>
     </div>
   {/if}
@@ -873,6 +872,29 @@
     font-size: 16px;
     font-weight: 600;
     margin: 0;
+  }
+  /* The language button sits just left of the gear: push both to the right. */
+  header h1 {
+    margin-right: auto;
+  }
+  .lang {
+    border: 1px solid var(--line);
+    background: none;
+    border-radius: 8px;
+    padding: 4px 8px;
+    margin-right: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .lang:hover {
+    color: var(--fg);
+  }
+  .lang .on {
+    color: var(--fg);
+    font-weight: 600;
+  }
+  .lang .sep {
+    margin: 0 3px;
   }
   button {
     font: inherit;

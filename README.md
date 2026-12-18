@@ -14,6 +14,7 @@ Drop PDF files (or whole folders) onto the window, see how much each file is exp
 - Splitting: in target-size mode, a file that is still too big at medium compression is cut into parts (`name_compressed_part1.pdf`, `_part2`, …), each under the size limit
 - Handles PDFs that mix digital pages and scanned pages, and file names in Thai or any other language
 - Keeps the original whenever the compressed file would be bigger
+- English and Thai: switch with the EN / TH button next to Settings
 - Windows builds carry their own Ghostscript, so nothing else needs installing
 
 Planned: custom DPI and JPEG quality, more settings (output folder, quality when splitting), macOS builds, signed installers. See [docs/STATUS.md](docs/STATUS.md).

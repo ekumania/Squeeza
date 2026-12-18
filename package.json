@@ -1,6 +1,6 @@
 {
   "name": "squeeza",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Drop-in PDF compressor for Windows and macOS",
   "type": "module",
   "scripts": {
