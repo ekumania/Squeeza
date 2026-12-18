@@ -30,7 +30,7 @@ npm run tauri dev
 ตรวจงานก่อน commit:
 - `cargo test --lib` และ `cargo clippy --lib --tests` (ใน `src-tauri/`)
   - เทสต์ engine รันกับ Ghostscript จริง ถ้าหาไม่เจอจะข้ามไปเงียบๆ
-  - ตอนนี้ผ่าน 52 ตัว ข้าม 1 ตัว (`report_accuracy` ที่ต้องสั่งรันเอง) (วัดบน Windows)
+  - ตอนนี้ผ่าน 53 ตัว ข้าม 1 ตัว (`report_accuracy` ที่ต้องสั่งรันเอง) (วัดบน Windows)
 - `npm run check` (svelte-check)
 
 Build สำหรับ Windows ที่มี Ghostscript ในตัว:
@@ -223,12 +223,22 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
   สลับตอนมีไฟล์ในรายการแล้วข้อความเปลี่ยนตาม หน้าตั้งค่าเปลี่ยนทั้งหน้า
 - ข้อความ error จาก Ghostscript (`detail`) ยังเป็นภาษาอังกฤษตามที่ Ghostscript ส่งมา
 
+### เวอร์ชัน 1.1.1: ไฟล์ที่เล็กกว่าขนาดที่ตั้ง ในโหมดแบ่งไฟล์
+
+- ปัญหา: โหมด "ไม่เกินขนาด" + ติ๊ก "แบ่งไฟล์ถ้าบีบไม่ถึง" ไฟล์ที่เล็กกว่าขนาดที่ตั้งอยู่แล้วไม่ถูกบีบ ขึ้นว่า "เล็กพออยู่แล้ว"
+- แก้แล้ว: เมื่อเปิดแบ่งไฟล์ ไฟล์ที่ไม่เกินขนาดอยู่แล้วจะถูกบีบ 1 รอบที่ "คุณภาพของไฟล์ที่แบ่ง" (ค่าเริ่มต้นบีบกลาง) และไม่แบ่ง
+  - ถ้าบีบแล้วไม่เล็กลง เก็บไฟล์เดิม (`KeptOriginal` "บีบเพิ่มไม่ได้")
+  - engine: `split::compress_to_target_or_split`; หน้าแอป: `smallSplit` / `worthIt` ใช้ `splitEstimated` แสดงขนาดที่คาดไว้และติ๊กไฟล์ให้เอง
+- ถ้า**ไม่**ติ๊กแบ่งไฟล์ ยังเหมือนเดิม: ไฟล์ที่เล็กกว่าขนาดอยู่แล้วไม่บีบ ("เล็กพออยู่แล้ว")
+- เทสต์ใหม่ 2 ตัวใน `split.rs` รวมเป็น 53 ผ่าน ข้าม 1; ลองในแอปแล้ว (เป้า 12 MB: ไฟล์ 4.7 MB และ 653 KB ถูกบีบเหลือ 28 KB และ 61 KB ไม่มีไฟล์ part)
+
 ### แจกบน GitHub Releases
 
 | เวอร์ชัน | commit | สิ่งที่มี |
 |---|---|---|
 | 1.0.0 | `b95df22` | ตัวแรกที่แจก (ส่ง zip ให้เพื่อนโดยตรง ไม่ได้ขึ้น Releases) |
 | 1.1.0 | `dabc48f` (tag `v1.1.0`) | ภาษาอังกฤษ/ไทย, Release แรกบน GitHub |
+| 1.1.1 | (ยังไม่ติด tag / ยังไม่ขึ้น Release) | บีบไฟล์ที่เล็กกว่าขนาดที่ตั้งในโหมดแบ่งไฟล์ |
 
 - repo `ekumania/Squeeza` เปลี่ยนเป็น **public** แล้ว ใครก็โหลดได้ไม่ต้องล็อกอิน
   GitHub แนบ Source code (zip/tar.gz) ให้เองทุก Release ตรงตามเงื่อนไข AGPL
@@ -285,7 +295,7 @@ npm run tauri build -- --config src-tauri/tauri.windows-x64.conf.json
 - [ ] **Windows ARM64**: ยังไม่มี build (Ghostscript ไม่มีตัว ARM64 อย่างเป็นทางการ)
   - เครื่อง ARM ใช้ตัว x64 หรือ x86 ผ่าน emulation ได้
 - [ ] **อัปเดตอัตโนมัติ** (Tauri updater)
-- [x] **เลขเวอร์ชัน**: ตอนนี้ 1.1.0 (1.0.0 คือตัวแรกที่แจก; ตั้งใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน)
+- [x] **เลขเวอร์ชัน**: ตอนนี้ 1.1.1 (1.0.0 คือตัวแรกที่แจก; ตั้งใน `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` ให้ตรงกัน)
   - ชื่อ zip เอามาจาก `tauri.conf.json` และหน้าตั้งค่าแสดงเวอร์ชันด้วย `getVersion()` จากที่เดียวกัน
 
 ### เก็บกวาดเล็กๆ

@@ -36,6 +36,7 @@ const en = {
   jbig2: "Black-and-white images in this file are already JBIG2-compressed, so there may be little to gain",
   sampled: "Estimated by compressing a sample of pages",
   alreadySmall: "Already small enough",
+  alreadyUnder: (size: string) => `Already under the limit (${size}), so it is compressed but not split`,
   onePass: (level: string, size: string) => `${level} in one pass gives ~${size}`,
   strongest: (level: string, limit: string, size: string) =>
     `Some pages are still over ${limit} per file at ${level}, so the strongest settings are used: ~${size}`,
@@ -172,6 +173,7 @@ const th: Strings = {
   jbig2: "ภาพขาวดำในไฟล์บีบแบบ JBIG2 มาแล้ว อาจลดได้น้อย",
   sampled: "ประมาณจากการบีบตัวอย่างบางหน้า",
   alreadySmall: "เล็กพออยู่แล้ว",
+  alreadyUnder: (size) => `ไม่เกินขนาดอยู่แล้ว (${size}) จึงบีบอย่างเดียว ไม่แบ่ง`,
   onePass: (level, size) => `${level}รอบเดียวได้ ~${size}`,
   strongest: (level, limit, size) => `มีหน้าที่${level}แล้วยังใหญ่เกินไฟล์ละ ${limit} จึงบีบแรงสุด ได้ ~${size}`,
   fits: (limit) => `ไม่เกิน ${limit} ✓`,

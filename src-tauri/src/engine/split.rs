@@ -59,6 +59,10 @@ pub const SPLIT_LEVEL: Level = Level::Medium;
 /// The one exception is a page too big for a part even at `SPLIT_LEVEL` (sharp
 /// scans): then the file is also compressed at the strongest settings, and that
 /// version is used instead, whole if it fits the target, otherwise split.
+///
+/// A file already under the target is still compressed at `split_settings`,
+/// once, and never split: the result is kept if it is smaller than the
+/// original, otherwise the original is.
 pub fn compress_to_target_or_split(
     gs: &Path,
     input: &Path,
@@ -70,7 +74,14 @@ pub fn compress_to_target_or_split(
 ) -> Result<Outcome, Error> {
     let original = fs::metadata(input)?.len();
     if original <= target {
-        return Ok(Outcome::AlreadySmall { original, target });
+        let file = TempFile::next_to(output);
+        let r = run(gs, input, &file.0, split_settings, None, cancel, |page, total| {
+            on_progress(Progress::run(page, total, 1, 1))
+        })?;
+        if r.size >= original {
+            return Ok(Outcome::KeptOriginal { original, attempted: r.size });
+        }
+        return keep_whole(file, output, original, r.size, r.repaired);
     }
     let mut passes = SPLIT_PASSES;
 
@@ -657,11 +668,42 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn small_files_are_left_alone() {
-        let Some((gs, d, input)) = book("or-split-small") else { return };
+    fn small_files_are_compressed_once_and_never_split() {
+        let Some((gs, d)) = setup("or-split-small") else { return };
+        let input = make_pdf(&gs, &d, "mixed.pdf", MIXED_PS, &[]);
+        let original = fs::metadata(&input).unwrap().len();
+        let medium = size_at(&gs, &d, &input, &SPLIT_LEVEL.settings());
+        assert!(medium < original, "the test file must shrink at the split level: {medium} vs {original}");
+
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |_| {});
-        assert!(matches!(outcome, Ok(Outcome::AlreadySmall { .. })), "{outcome:?}");
+        let (outcome, passes) = run_or_split(&gs, &input, &output, original * 2);
+        let Outcome::Compressed { compressed, .. } = outcome else { panic!("{outcome:?}") };
+        assert!(compressed.abs_diff(medium) < 64, "{compressed} vs {medium}");
+        assert_eq!(fs::metadata(&output).unwrap().len(), compressed);
+        assert_eq!(passes, vec![(1, 1)]);
+        assert!(no_temp_files_left(&d));
+    }
+
+    #[test]
+    fn a_small_file_that_does_not_shrink_is_kept() {
+        let Some((gs, d)) = setup("or-split-small-kept") else { return };
+        // Already compressed at the split level: another pass cannot make it smaller.
+        let first = make_pdf(&gs, &d, "mixed.pdf", MIXED_PS, &[]);
+        let input = d.join("once.pdf");
+        let tmp = TempFile::next_to(&input);
+        run_once(&gs, &first, &tmp.0, &SPLIT_LEVEL.settings(), None, &AtomicBool::new(false), |_, _| {}).unwrap();
+        fs::copy(&tmp.0, &input).unwrap();
+        drop(tmp);
+        let original = fs::metadata(&input).unwrap().len();
+
+        let output = crate::engine::output_path(&input, "_compressed");
+        let (outcome, _) = run_or_split(&gs, &input, &output, original * 2);
+        match outcome {
+            Outcome::KeptOriginal { .. } => assert!(!output.exists()),
+            // Ghostscript may still shave a few bytes off.
+            Outcome::Compressed { compressed, .. } => assert!(compressed < original),
+            other => panic!("{other:?}"),
+        }
         assert!(no_temp_files_left(&d));
     }
 

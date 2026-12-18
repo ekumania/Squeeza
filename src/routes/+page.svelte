@@ -238,8 +238,22 @@
       return;
     }
     const v = row.est.value;
-    row.selected =
-      mode.kind === "target" ? v.original > mode.bytes : v.estimated < v.original * (1 - LITTLE_GAIN);
+    row.selected = worthIt(v);
+  }
+
+  /// With splitting on, a file already under the target is still compressed,
+  /// at the split level (see smallSplit); without it, it is left alone.
+  function worthIt(v: Estimate): boolean {
+    if (mode.kind !== "target") return v.estimated < v.original * (1 - LITTLE_GAIN);
+    if (v.original > mode.bytes) return true;
+    const size = smallSplit(v);
+    return size !== null && size < v.original * (1 - LITTLE_GAIN);
+  }
+
+  /// Target mode with splitting, for a file already under the target: the
+  /// size it gets at the split level (it is compressed once, never split).
+  function smallSplit(v: Estimate): number | null {
+    return mode.kind === "target" && mode.split && v.original <= mode.bytes ? v.splitEstimated : null;
   }
 
   // New settings: drop estimates in flight for the old ones and start over.
@@ -274,6 +288,13 @@
     ].filter(Boolean);
     const title = notes.join("\n");
     const about = v.exact ? "" : "~";
+    const small = smallSplit(v);
+    if (small !== null) {
+      const how = t.onePass(t.levels[splitLevel], formatSize(small));
+      const why = [t.alreadyUnder(formatSize(v.original)), how, title].filter(Boolean).join("\n");
+      if (small >= v.original * (1 - LITTLE_GAIN)) return { text: t.littleGain, tone: "muted", title: why };
+      return { text: `${formatSize(small)} ${percent(v.original, small)}`, title: why };
+    }
     if (mode.kind === "target") {
       if (v.original <= mode.bytes) return { text: t.alreadySmall, tone: "muted", title };
       const plan = mode.split ? splitPlan(v, mode.bytes) : null;
