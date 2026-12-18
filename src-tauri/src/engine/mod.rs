@@ -53,6 +53,24 @@ impl Level {
     }
 }
 
+/// Lowest and highest image DPI a user may set by hand.
+pub const CUSTOM_DPI: (u32, u32) = (36, 600);
+
+impl Settings {
+    /// The user's own image DPI and JPEG quality. Black-and-white images (scanned
+    /// text) get twice the DPI, between 300 and 600, as in the presets: below
+    /// 300 dpi they turn hard to read long before they save much.
+    pub fn custom(image_dpi: u32, jpeg_quality: u8) -> Settings {
+        let image_dpi = image_dpi.clamp(CUSTOM_DPI.0, CUSTOM_DPI.1);
+        Settings {
+            image_dpi,
+            mono_dpi: (image_dpi * 2).clamp(300, 600),
+            jpeg_quality: jpeg_quality.clamp(1, 100),
+            downsample_threshold: 1.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
@@ -117,16 +135,47 @@ impl std::fmt::Display for Error {
 }
 
 /// `report.pdf` -> `report_compressed.pdf`, or `report_compressed (2).pdf` if that exists.
+/// The app itself goes through `output_path_in`, which can also use another folder.
+#[cfg(test)]
 pub fn output_path(input: &Path, suffix: &str) -> PathBuf {
     let dir = input.parent().unwrap_or(Path::new("."));
+    output_path_in(dir, input, suffix, |_| false)
+}
+
+/// Like `output_path`, but in `dir`, also skipping names for which `taken` says
+/// yes: files being written right now that do not exist yet (two inputs with
+/// the same name, from different folders, compressed at once into one folder).
+pub fn output_path_in(dir: &Path, input: &Path, suffix: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut candidate = dir.join(format!("{stem}{suffix}.pdf"));
     let mut n = 2;
-    while candidate.exists() {
+    while candidate.exists() || taken(&candidate) || same_file(&candidate, input) {
         candidate = dir.join(format!("{stem}{suffix} ({n}).pdf"));
         n += 1;
     }
     candidate
+}
+
+/// Whether `a` names `b` (case-insensitively on Windows), so an empty suffix in
+/// the same folder never overwrites the original.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| p.canonicalize().ok();
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            || canon(a).is_some_and(|c| Some(c) == canon(b))
+    } else {
+        a == b || canon(a).is_some_and(|c| Some(c) == canon(b))
+    }
+}
+
+/// Keeps what is safe in a file name from a user-typed suffix: no path
+/// separators or characters Windows forbids, no trailing dots or spaces.
+pub fn clean_suffix(suffix: &str) -> String {
+    let kept: String = suffix
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+        .collect();
+    kept.trim_end_matches(['.', ' ']).to_owned()
 }
 
 /// Compresses `input` into `output` (which may be the same path, to overwrite).
@@ -450,5 +499,34 @@ false 3 colorimage grestore showpage
         assert_eq!(output_path(&input, "_compressed"), d.join("a_compressed.pdf"));
         fs::write(d.join("a_compressed.pdf"), b"x").unwrap();
         assert_eq!(output_path(&input, "_compressed"), d.join("a_compressed (2).pdf"));
+
+        // Names being written right now are skipped too.
+        let taken = d.join("a_compressed (2).pdf");
+        assert_eq!(output_path_in(&d, &input, "_compressed", |p| p == taken), d.join("a_compressed (3).pdf"));
+
+        // An empty suffix in the original's own folder never lands on the original.
+        fs::write(&input, b"%PDF-").unwrap();
+        assert_eq!(output_path(&input, ""), d.join("a (2).pdf"));
+        // In another folder it keeps the plain name.
+        let other = d.join("out");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(output_path_in(&other, &input, "", |_| false), other.join("a.pdf"));
+    }
+
+    #[test]
+    fn suffixes_lose_unsafe_characters() {
+        assert_eq!(clean_suffix("_small"), "_small");
+        assert_eq!(clean_suffix(" ย่อ"), " ย่อ");
+        assert_eq!(clean_suffix("../x:y*?"), "..xy");
+        assert_eq!(clean_suffix("_v2. "), "_v2");
+    }
+
+    #[test]
+    fn custom_settings_stay_in_range() {
+        let s = Settings::custom(150, 75);
+        assert_eq!((s.image_dpi, s.mono_dpi, s.jpeg_quality), (150, 300, 75));
+        let s = Settings::custom(1000, 0);
+        assert_eq!((s.image_dpi, s.mono_dpi, s.jpeg_quality), (600, 600, 1));
+        assert_eq!(Settings::custom(10, 50).image_dpi, 36);
     }
 }

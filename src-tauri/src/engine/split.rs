@@ -10,7 +10,7 @@
 
 use super::analyze::{analyze_doc, Analysis};
 use super::target::{settings_for, MIN_DPI};
-use super::{run_once, Error, Level, Outcome, Progress, TempFile};
+use super::{run_once, Error, Level, Outcome, Progress, Settings, TempFile};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -50,7 +50,7 @@ const SPLIT_PASSES: u32 = 2;
 /// 36 dpi, which is barely readable.
 pub const SPLIT_LEVEL: Level = Level::Medium;
 
-/// Target-size mode with splitting: compresses once at `SPLIT_LEVEL` and, if
+/// Target-size mode with splitting: compresses once at `split_settings` and, if
 /// the result is still above `target`, splits it into parts of at most
 /// `target` bytes, named after `output` (see `split`). Unlike
 /// `target::compress_to_target` it never searches for the strongest settings
@@ -64,6 +64,7 @@ pub fn compress_to_target_or_split(
     input: &Path,
     output: &Path,
     target: u64,
+    split_settings: &Settings,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Outcome, Error> {
@@ -75,7 +76,7 @@ pub fn compress_to_target_or_split(
 
     // Pass 1: compress once at SPLIT_LEVEL.
     let medium = TempFile::next_to(output);
-    let medium_size = run_once(gs, input, &medium.0, &SPLIT_LEVEL.settings(), None, cancel, |page, total| {
+    let medium_size = run_once(gs, input, &medium.0, split_settings, None, cancel, |page, total| {
         on_progress(Progress { page, total, pass: 1, passes })
     })?;
     if medium_size <= target {
@@ -408,7 +409,11 @@ pub(crate) mod tests {
 
     /// Ghostscript reads the file through without complaint.
     fn opens_cleanly(gs: &Path, file: &Path) -> bool {
-        let out = Command::new(gs).args(["-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=nullpage"]).arg(file).output().unwrap();
+        // Through `paths::input`, as the engine does: on Windows Ghostscript
+        // cannot open names outside the ANSI code page, such as Thai ones.
+        let openable = crate::engine::paths::input(file).unwrap();
+        let out =
+            Command::new(gs).args(["-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=nullpage"]).arg(&openable.path).output().unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         out.status.success() && !text.contains("rror")
     }
@@ -499,7 +504,7 @@ pub(crate) mod tests {
     /// Runs `compress_to_target_or_split`, noting each (pass, passes) reported.
     fn run_or_split(gs: &Path, input: &Path, output: &Path, target: u64) -> (Outcome, Vec<(u32, u32)>) {
         let mut passes = Vec::new();
-        let outcome = compress_to_target_or_split(gs, input, output, target, &AtomicBool::new(false), |p| {
+        let outcome = compress_to_target_or_split(gs, input, output, target, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |p| {
             if passes.last() != Some(&(p.pass, p.passes)) {
                 passes.push((p.pass, p.passes));
             }
@@ -574,7 +579,7 @@ pub(crate) mod tests {
     fn small_files_are_left_alone() {
         let Some((gs, d, input)) = book("or-split-small") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &AtomicBool::new(false), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 50_000_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(false), |_| {});
         assert!(matches!(outcome, Ok(Outcome::AlreadySmall { .. })), "{outcome:?}");
         assert!(no_temp_files_left(&d));
     }
@@ -583,7 +588,7 @@ pub(crate) mod tests {
     fn cancelling_compress_or_split_leaves_nothing_behind() {
         let Some((gs, d, input)) = book("or-split-cancel") else { return };
         let output = crate::engine::output_path(&input, "_compressed");
-        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &AtomicBool::new(true), |_| {});
+        let outcome = compress_to_target_or_split(&gs, &input, &output, 10_000, &SPLIT_LEVEL.settings(), &AtomicBool::new(true), |_| {});
         assert_eq!(outcome, Err(Error::Cancelled));
         assert!(fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("_compressed")));
         assert!(no_temp_files_left(&d));

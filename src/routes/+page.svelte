@@ -9,9 +9,15 @@
   type FileKind = "pdf" | "notPdf" | "unreadable";
   type FileEntry = { path: string; name: string; size: number; kind: FileKind };
   type Level = "low" | "medium" | "high";
-  /// What the footer picker offers: a preset, or "no bigger than N MB".
-  type Choice = Level | "target";
-  type Mode = { kind: "level"; level: Level } | { kind: "target"; bytes: number; split: boolean };
+  /// What the footer picker offers: a preset, the user's own settings, or "no bigger than N MB".
+  type Choice = Level | "custom" | "target";
+  type Mode =
+    | { kind: "level"; level: Level }
+    | { kind: "custom"; imageDpi: number; jpegQuality: number }
+    | { kind: "target"; bytes: number; split: boolean; splitLevel: Level };
+  /// Where compressed files go: `folder` null means next to each original.
+  type Output = { folder: string | null; suffix: string };
+  type GsInfo = { path: string; version: string | null; chosen: boolean };
   type Part = { output: string; size: number; pages: [number, number]; over: boolean };
   type Outcome =
     | { kind: "compressed"; output: string; original: number; compressed: number }
@@ -22,7 +28,7 @@
   type EngineError = { kind: "ghostscriptNotFound" | "passwordProtected" | "cancelled" | "ghostscript" | "io"; detail?: string };
   type Job =
     | { state: "idle" }
-    | { state: "queued"; mode: Mode }
+    | { state: "queued"; mode: Mode; output: Output }
     | { state: "running"; page: number; total: number | null; pass: number; passes: number; mode: Mode }
     | { state: "done"; outcome: Outcome }
     | { state: "failed"; error: EngineError };
@@ -51,9 +57,19 @@
   const ESTIMATE_PARALLEL = 2;
   /// Below this saving a file is unticked by default.
   const LITTLE_GAIN = 0.05;
-  /// Files compressed at once. Ghostscript uses one core per file; half the
-  /// cores leaves room for the rest of the machine. Settings will let users change it.
-  const WORKERS = Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+  /// Files compressed at once, unless changed in Settings. Ghostscript uses one
+  /// core per file; half the cores leaves room for the rest of the machine.
+  const DEFAULT_WORKERS = Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+  const MAX_WORKERS = 8;
+  const DEFAULT_SUFFIX = "_compressed";
+  const levelName: Record<Level, string> = { low: "บีบน้อย", medium: "บีบกลาง", high: "บีบมาก" };
+  const isWindows = navigator.userAgent.includes("Windows");
+
+  /// A number setting from localStorage, or `fallback` when missing or not a number.
+  function stored(key: string, fallback: number): number {
+    const v = Number(localStorage.getItem(key));
+    return localStorage.getItem(key) !== null && Number.isFinite(v) ? v : fallback;
+  }
 
   let rows = $state<Row[]>([]);
   let hovering = $state(false);
@@ -61,38 +77,86 @@
   let recursive = $state(localStorage.getItem("recursive") === "true");
   let choice = $state<Choice>((localStorage.getItem("choice") as Choice) ?? "medium");
   let targetMb = $state(Number(localStorage.getItem("targetMb")) || 5);
-  /// Target mode: cut files that cannot get small enough into parts. Settings will take this over.
+  /// Target mode: cut files that cannot get small enough into parts, compressed at `splitLevel`.
   let split = $state(localStorage.getItem("split") === "true");
+  let splitLevel = $state<Level>((localStorage.getItem("splitLevel") as Level) ?? "medium");
+  /// The "custom" choice: image DPI and JPEG quality set in Settings.
+  let customDpi = $state(stored("customDpi", 150));
+  let customQuality = $state(stored("customQuality", 75));
+  /// Output folder ("" = next to each original) and the suffix added to names.
+  let outputFolder = $state(localStorage.getItem("outputFolder") ?? "");
+  let suffix = $state(localStorage.getItem("suffix") ?? DEFAULT_SUFFIX);
+  /// How many files are compressed at once.
+  let workers = $state(stored("workers", DEFAULT_WORKERS));
+  /// Ghostscript picked by hand ("" = the one Squeeza finds by itself).
+  let gsChosen = $state(localStorage.getItem("gsChosen") ?? "");
+  let gsError = $state<string | null>(null);
   /// Workers taking files off the queue right now.
-  let workers = 0;
+  let active = 0;
   /// Files queued since the queue was last empty, for the "X/Y" in the footer.
   let batch = $state<string[]>([]);
-  let gsPath = $state<string | null | undefined>(undefined);
+  let gs = $state<GsInfo | null | undefined>(undefined);
+  const gsPath = $derived(gs === undefined ? undefined : (gs?.path ?? null));
 
   $effect(() => localStorage.setItem("recursive", String(recursive)));
   $effect(() => localStorage.setItem("choice", choice));
   $effect(() => localStorage.setItem("targetMb", String(targetMb)));
   $effect(() => localStorage.setItem("split", String(split)));
+  $effect(() => localStorage.setItem("splitLevel", splitLevel));
+  $effect(() => localStorage.setItem("customDpi", String(customDpi)));
+  $effect(() => localStorage.setItem("customQuality", String(customQuality)));
+  $effect(() => localStorage.setItem("outputFolder", outputFolder));
+  $effect(() => localStorage.setItem("suffix", suffix));
+  $effect(() => localStorage.setItem("workers", String(workers)));
+  $effect(() => localStorage.setItem("gsChosen", gsChosen));
 
   const targetValid = $derived(Number.isFinite(targetMb) && targetMb >= 0.05);
+  const customValid = $derived(
+    Number.isInteger(customDpi) && customDpi >= 36 && customDpi <= 600 &&
+      Number.isInteger(customQuality) && customQuality >= 10 && customQuality <= 100,
+  );
+  const workersValid = $derived(Number.isInteger(workers) && workers >= 1 && workers <= MAX_WORKERS);
+  /// The suffix as the engine will use it (`clean_suffix` in Rust).
+  const cleanSuffix = $derived(suffix.replace(/[\/\\:*?"<>|\u0000-\u001f]/g, "").replace(/[. ]+$/, ""));
+  /// Without a folder of its own, an empty suffix would only give "name (2).pdf" next to the original.
+  const outputValid = $derived(outputFolder !== "" || cleanSuffix !== "");
+  const output = $derived<Output>({ folder: outputFolder || null, suffix: cleanSuffix });
+  /// Whatever blocks Start besides an empty list, as a reason to show.
+  const blocker = $derived(
+    !gsPath
+      ? "ไม่พบ Ghostscript"
+      : choice === "target" && !targetValid
+        ? "ขนาดเป้าหมายต้องอย่างน้อย 0.05 MB"
+        : choice === "custom" && !customValid
+          ? "ค่าที่กำหนดเองไม่ถูกต้อง (ดูในหน้าตั้งค่า)"
+          : !outputValid
+            ? "ต้องมีคำต่อท้ายชื่อไฟล์ เมื่อบันทึกไว้ข้างไฟล์ต้นฉบับ (ดูในหน้าตั้งค่า)"
+            : null,
+  );
   const mode = $derived<Mode>(
     choice === "target"
-      ? { kind: "target", bytes: Math.round(targetMb * MB), split }
-      : { kind: "level", level: choice },
+      ? { kind: "target", bytes: Math.round(targetMb * MB), split, splitLevel }
+      : choice === "custom"
+        ? { kind: "custom", imageDpi: customDpi, jpegQuality: customQuality }
+        : { kind: "level", level: choice },
   );
 
-  /// Estimates depend on the preset; in target mode on the strongest settings only
-  /// (and the split level, with splitting on), so changing the target size does
-  /// not start new estimates.
-  const estKey = $derived(mode.kind === "target" ? (mode.split ? "target-split" : "target") : mode.level);
+  /// Estimates depend on the preset or custom values; in target mode on the
+  /// strongest settings only (and the split level, with splitting on), so
+  /// changing the target size does not start new estimates.
+  const estKey = $derived(
+    mode.kind === "target"
+      ? mode.split ? `target-split-${mode.splitLevel}` : "target"
+      : mode.kind === "custom"
+        ? `custom-${mode.imageDpi}-${mode.jpegQuality}`
+        : mode.level,
+  );
 
-  /// About how many parts a file is cut into at `target` bytes a part, as the
-  /// engine does it (`estimate::parts` in Rust): the Medium version is split
-  /// unless its biggest page cannot fit in a part, then the 36 dpi version.
   /// What target mode with splitting will do with this file, as the engine does
-  /// it: compress once at Medium, and split that if it is still too big. Only
-  /// if some page would not fit in a part at Medium, the strongest settings
-  /// instead. `parts` is 1 when the file fits whole.
+  /// it (`estimate::parts` in Rust): compress once at the split level, and split
+  /// that if it is still too big. Only if some page would not fit in a part at
+  /// that level, the strongest settings (36 dpi) instead. `medium` says the
+  /// split level was used; `parts` is 1 when the file fits whole.
   function splitPlan(v: Estimate, target: number): { parts: number; size: number; medium: boolean } | null {
     if (v.splitEstimated === null || v.splitOverhead === null) return null;
     const overhead = v.splitOverhead;
@@ -170,6 +234,7 @@
 
   function estimateCell(row: Row): Cell {
     const est = row.est;
+    if (choice === "custom" && !customValid) return { text: "ค่าที่กำหนดเองไม่ถูกต้อง", tone: "warn" };
     if (!est || est.state === "pending" || est.key !== estKey) return { text: "กำลังประเมิน…", tone: "muted" };
     if (est.state === "failed") return { text: errorLabel[est.error.kind], tone: "warn", title: est.error.detail };
     const v = est.value;
@@ -184,9 +249,10 @@
       if (v.original <= mode.bytes) return { text: "เล็กพออยู่แล้ว", tone: "muted", title };
       const plan = mode.split ? splitPlan(v, mode.bytes) : null;
       if (plan !== null) {
+        const level = levelName[mode.splitLevel];
         const how = plan.medium
-          ? `บีบกลางรอบเดียวได้ ~${formatSize(plan.size)}`
-          : `มีหน้าที่บีบกลางแล้วยังใหญ่เกินไฟล์ละ ${formatSize(mode.bytes)} จึงบีบแรงสุด ได้ ~${formatSize(plan.size)}`;
+          ? `${level}รอบเดียวได้ ~${formatSize(plan.size)}`
+          : `มีหน้าที่${level}แล้วยังใหญ่เกินไฟล์ละ ${formatSize(mode.bytes)} จึงบีบแรงสุด ได้ ~${formatSize(plan.size)}`;
         if (plan.parts === 1) {
           return { text: `ไม่เกิน ${formatSize(mode.bytes)} ✓`, tone: "ok", title: [how, title].filter(Boolean).join("\n") };
         }
@@ -241,7 +307,7 @@
 
   /// Expected saving over ticked files that are estimated and still to do (preset mode).
   const expectedSaving = $derived(
-    mode.kind === "level"
+    mode.kind !== "target"
       ? todo.reduce((n, r) => {
           if (r.est?.state !== "done" || r.est.key !== estKey) return n;
           return n + Math.max(0, r.est.value.original - r.est.value.estimated);
@@ -254,16 +320,18 @@
   /// only files queued afterwards.
   function start() {
     const runMode = mode;
+    const runOutput = output;
     if (!running) batch = [];
     for (const r of todo) {
-      r.job = { state: "queued", mode: runMode };
+      r.job = { state: "queued", mode: runMode, output: runOutput };
       if (!batch.includes(r.path)) batch.push(r.path);
     }
-    while (workers < WORKERS && rows.some((r) => r.job.state === "queued")) {
-      workers++;
+    const limit = workersValid ? workers : DEFAULT_WORKERS;
+    while (active < limit && rows.some((r) => r.job.state === "queued")) {
+      active++;
       work().finally(() => {
-        workers--;
-        if (workers === 0) pump(); // files added while compressing still need estimates
+        active--;
+        if (active === 0) pump(); // files added while compressing still need estimates
       });
     }
   }
@@ -274,11 +342,11 @@
       const row = rows.find((r) => r.job.state === "queued");
       if (!row || row.job.state !== "queued") return;
       const { path } = row;
-      const runMode = row.job.mode;
+      const { mode: runMode, output: runOutput } = row.job;
       row.job = { state: "running", page: 0, total: null, pass: 1, passes: 1, mode: runMode };
       let job: Job;
       try {
-        job = { state: "done", outcome: await invoke<Outcome>("compress_file", { path, mode: runMode }) };
+        job = { state: "done", outcome: await invoke<Outcome>("compress_file", { path, mode: runMode, output: runOutput }) };
       } catch (e) {
         const error = e as EngineError;
         job = error.kind === "cancelled" ? { state: "idle" } : { state: "failed", error };
@@ -350,8 +418,37 @@
     unreadable: "เปิดไฟล์ไม่ได้",
   };
 
+  /// Uses the Ghostscript at `path` ("" = the one found by itself) and refreshes `gs`.
+  async function useGhostscript(path: string) {
+    try {
+      gs = await invoke<GsInfo | null>("set_ghostscript_path", { path: path || null });
+      gsChosen = path;
+      gsError = null;
+    } catch {
+      gsError = `ไฟล์นี้ไม่ใช่ Ghostscript ที่ใช้งานได้: ${path}`;
+      gs = await invoke<GsInfo | null>("ghostscript_info");
+    }
+  }
+
+  async function pickGhostscript() {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: isWindows ? [{ name: "Ghostscript", extensions: ["exe"] }] : undefined,
+    });
+    if (typeof picked === "string") await useGhostscript(picked);
+  }
+
+  async function pickOutputFolder() {
+    const picked = await open({ directory: true, multiple: false, defaultPath: outputFolder || undefined });
+    if (typeof picked === "string") outputFolder = picked;
+  }
+
+  /// "report.pdf" as it would come out with the current output settings.
+  const outputExample = $derived(`report${cleanSuffix}.pdf`);
+
   onMount(() => {
-    invoke<string | null>("ghostscript_path").then((p) => (gsPath = p));
+    useGhostscript(gsChosen);
     type ProgressEvent = { path: string; page: number; total: number | null; pass: number; passes: number };
     const unlistenProgress = listen<ProgressEvent>("compress-progress", (e) => {
       const { path, page, total, pass, passes } = e.payload;
@@ -386,7 +483,10 @@
   </header>
 
   {#if gsPath === null}
-    <p class="banner">ไม่พบ Ghostscript จึงยังบีบอัดไม่ได้ ติดตั้งจาก ghostscript.com แล้วเปิดแอปใหม่</p>
+    <p class="banner">
+      ไม่พบ Ghostscript จึงยังบีบอัดไม่ได้ ติดตั้งจาก ghostscript.com แล้วเปิดแอปใหม่
+      หรือ <button class="inline" onclick={() => (showSettings = true)}>เลือกไฟล์ Ghostscript เอง</button>
+    </p>
   {/if}
 
   <button class="drop" class:hovering class:compact={rows.length > 0} onclick={pickFiles}>
@@ -494,6 +594,7 @@
             <option value="low">บีบน้อย (คุณภาพสูง)</option>
             <option value="medium">บีบกลาง</option>
             <option value="high">บีบมาก (ไฟล์เล็กสุด)</option>
+            <option value="custom">กำหนดเอง ({customDpi} dpi, JPEG {customQuality})</option>
             <option value="target">ไม่เกินขนาดที่กำหนด</option>
           </select>
           {#if choice === "target"}
@@ -501,13 +602,13 @@
               <input type="number" min="0.05" step="0.5" bind:value={targetMb} aria-label="ขนาดเป้าหมาย (MB)" />
               MB
             </label>
-            <label class="split" title="ไฟล์ที่บีบแรงสุดแล้วยังเกินขนาด จะแบ่งเป็นหลายไฟล์ ไฟล์ละไม่เกินขนาดนี้">
+            <label class="split" title={`ไฟล์ที่บีบแรงสุดแล้วยังเกินขนาด จะ${levelName[splitLevel]}แล้วแบ่งเป็นหลายไฟล์ ไฟล์ละไม่เกินขนาดนี้`}>
               <input type="checkbox" bind:checked={split} />
               แบ่งไฟล์ถ้าบีบไม่ถึง
             </label>
           {/if}
         </div>
-        <button class="primary" disabled={todo.length === 0 || !gsPath || (choice === "target" && !targetValid)} onclick={start}>
+        <button class="primary" disabled={todo.length === 0 || blocker !== null} title={blocker ?? undefined} onclick={start}>
           {running ? "เพิ่มเข้าคิว" : "เริ่มบีบอัด"} ({todo.length} ไฟล์)
         </button>
       {/if}
@@ -520,12 +621,128 @@
         <h1>ตั้งค่า</h1>
         <button class="icon" aria-label="ปิด" onclick={() => (showSettings = false)}>✕</button>
       </header>
-      <label class="setting">
-        <input type="checkbox" bind:checked={recursive} />
-        ค้นหา PDF ในโฟลเดอร์ย่อยด้วย เมื่อวางโฟลเดอร์
-      </label>
-      <p class="todo">ขนาดเป้าหมาย, ที่บันทึกไฟล์ และตัวเลือกอื่นจะตามมาในขั้นถัดไป</p>
-      <p class="todo">Ghostscript: {gsPath ?? "ไม่พบ"}</p>
+      <div class="sections">
+        <section>
+          <h2>การเพิ่มไฟล์</h2>
+          <label class="setting">
+            <input type="checkbox" bind:checked={recursive} />
+            ค้นหา PDF ในโฟลเดอร์ย่อยด้วย เมื่อวางโฟลเดอร์
+          </label>
+        </section>
+
+        <section>
+          <h2>คุณภาพแบบกำหนดเอง</h2>
+          <p class="note">ใช้เมื่อเลือก "กำหนดเอง" ที่แถบล่าง</p>
+          <label class="row" class:invalid={!Number.isInteger(customDpi) || customDpi < 36 || customDpi > 600}>
+            <span>ความละเอียดภาพ</span>
+            <input type="number" min="36" max="600" step="1" bind:value={customDpi} />
+            <span class="unit">dpi (36–600)</span>
+          </label>
+          <label class="row" class:invalid={!Number.isInteger(customQuality) || customQuality < 10 || customQuality > 100}>
+            <span>คุณภาพ JPEG</span>
+            <input type="range" min="10" max="100" step="1" bind:value={customQuality} />
+            <span class="unit">{customQuality}</span>
+          </label>
+          <p class="note">
+            ภาพที่ละเอียดเกิน {customDpi} dpi จะถูกลดลงมา ส่วนภาพขาวดำ (เช่น สแกนตัวหนังสือ) ใช้ {Math.min(600, Math.max(300, customDpi * 2))} dpi
+            เพื่อให้ยังอ่านออก · ค่าในระดับสำเร็จรูป: บีบน้อย 300/90, บีบกลาง 150/75, บีบมาก 72/60
+          </p>
+        </section>
+
+        <section>
+          <h2>ไม่เกินขนาดที่กำหนด</h2>
+          <label class="setting">
+            <input type="checkbox" bind:checked={split} />
+            แบ่งเป็นหลายไฟล์ ถ้าบีบแรงสุดแล้วยังเกินขนาด
+          </label>
+          <label class="row" class:disabled={!split}>
+            <span>คุณภาพของไฟล์ที่แบ่ง</span>
+            <select bind:value={splitLevel} disabled={!split}>
+              <option value="low">บีบน้อย (คุณภาพสูง, ได้หลายไฟล์)</option>
+              <option value="medium">บีบกลาง</option>
+              <option value="high">บีบมาก (ได้ไฟล์น้อยลง)</option>
+            </select>
+          </label>
+        </section>
+
+        <section>
+          <h2>ที่บันทึกไฟล์</h2>
+          <label class="setting">
+            <input type="radio" name="where" checked={outputFolder === ""} onchange={() => (outputFolder = "")} />
+            โฟลเดอร์เดียวกับไฟล์ต้นฉบับ
+          </label>
+          <div class="setting">
+            <input
+              type="radio"
+              name="where"
+              checked={outputFolder !== ""}
+              onchange={async (e) => {
+                const radio = e.currentTarget;
+                await pickOutputFolder();
+                radio.checked = outputFolder !== ""; // the dialog may have been cancelled
+              }}
+              aria-label="โฟลเดอร์ที่เลือก"
+            />
+            {#if outputFolder}
+              <span class="path" title={outputFolder}>{outputFolder}</span>
+            {:else}
+              <span>โฟลเดอร์ที่เลือก</span>
+            {/if}
+            <button class="ghost small" onclick={pickOutputFolder}>เลือก…</button>
+          </div>
+          <label class="row" class:invalid={!outputValid}>
+            <span>คำต่อท้ายชื่อไฟล์</span>
+            <input type="text" bind:value={suffix} placeholder={DEFAULT_SUFFIX} spellcheck="false" />
+            {#if suffix !== DEFAULT_SUFFIX}
+              <button class="ghost small" onclick={() => (suffix = DEFAULT_SUFFIX)}>ค่าเดิม</button>
+            {/if}
+          </label>
+          <p class="note" class:warn={!outputValid}>
+            {#if outputValid}
+              report.pdf → {outputExample} · ไม่เขียนทับไฟล์ที่มีอยู่ ถ้าชื่อซ้ำจะเติม (2)
+            {:else}
+              ถ้าบันทึกไว้ข้างไฟล์ต้นฉบับ ต้องมีคำต่อท้าย ไม่อย่างนั้นชื่อจะซ้ำกับต้นฉบับ
+            {/if}
+          </p>
+        </section>
+
+        <section>
+          <h2>การทำงาน</h2>
+          <label class="row" class:invalid={!workersValid}>
+            <span>บีบพร้อมกัน</span>
+            <input type="number" min="1" max={MAX_WORKERS} step="1" bind:value={workers} />
+            <span class="unit">ไฟล์</span>
+            {#if workers !== DEFAULT_WORKERS}
+              <button class="ghost small" onclick={() => (workers = DEFAULT_WORKERS)}>ค่าเดิม ({DEFAULT_WORKERS})</button>
+            {/if}
+          </label>
+          <p class="note">
+            เครื่องนี้มี {navigator.hardwareConcurrency || "?"} คอร์ · ไฟล์ละ 1 คอร์ ใส่มากเกินไปเครื่องจะช้าลง
+            · มีผลกับไฟล์ที่เข้าคิวหลังจากนี้
+          </p>
+        </section>
+
+        <section>
+          <h2>Ghostscript</h2>
+          {#if gs}
+            <p class="path" title={gs.path}>{gs.path}</p>
+            <p class="note">
+              {gs.version ? `เวอร์ชัน ${gs.version}` : "เปิดใช้ไม่ได้"} · {gs.chosen ? "เลือกเอง" : "หาเจอเอง"}
+            </p>
+          {:else if gs === null}
+            <p class="note warn">ไม่พบ Ghostscript</p>
+          {/if}
+          {#if gsError}<p class="note warn">{gsError}</p>{/if}
+          <div class="setting">
+            <button class="ghost small" onclick={pickGhostscript}>
+              เลือกไฟล์{isWindows ? " gswin64c.exe" : " gs"} เอง…
+            </button>
+            {#if gsChosen}
+              <button class="ghost small" onclick={() => useGhostscript("")}>ใช้ตัวที่หาเจอเอง</button>
+            {/if}
+          </div>
+        </section>
+      </div>
     </div>
   {/if}
 </main>
@@ -791,14 +1008,97 @@
     flex-direction: column;
     gap: 16px;
   }
+  .sections {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding-bottom: 8px;
+  }
+  section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  h2 {
+    font-size: 13px;
+    font-weight: 600;
+    margin: 0;
+  }
   .setting {
     display: flex;
     gap: 8px;
     align-items: center;
+    min-width: 0;
   }
-  .todo {
+  .row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .row > span:first-child {
+    min-width: 128px;
+  }
+  .row input[type="number"],
+  .row input[type="text"] {
+    font: inherit;
+    color: var(--fg);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 8px;
+  }
+  .row input[type="number"] {
+    width: 72px;
+  }
+  .row input[type="text"] {
+    flex: 1;
+    min-width: 0;
+  }
+  .row input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent);
+  }
+  .row.invalid input {
+    border-color: var(--warn);
+  }
+  .row.disabled {
+    opacity: 0.5;
+  }
+  .unit {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .note {
     color: var(--muted);
     font-size: 12px;
     margin: 0;
+  }
+  .note.warn {
+    color: var(--warn);
+  }
+  .path {
+    margin: 0;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+  .ghost.small {
+    padding: 4px 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .inline {
+    border: 0;
+    background: none;
+    padding: 0;
+    color: var(--accent);
+    text-decoration: underline;
+    font-size: inherit;
   }
 </style>

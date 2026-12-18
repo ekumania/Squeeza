@@ -28,6 +28,24 @@ pub fn locate() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The version a Ghostscript executable reports (`gs --version`), or `None`
+/// when `path` is not a Ghostscript that runs.
+pub fn version(path: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    // A version is digits and dots, like "10.08.1".
+    let looks_right = !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (out.status.success() && looks_right).then_some(text)
+}
+
 /// Ghostscript's console program names, the build matching Squeeza's own first.
 #[cfg(all(windows, target_pointer_width = "64"))]
 const CONSOLE_NAMES: &[&str] = &["gswin64c.exe", "gswin32c.exe", "gs.exe"];
@@ -201,6 +219,15 @@ mod tests {
     fn versions_sort_numerically() {
         assert!(version_key("gs10.08.1") > version_key("gs9.56.1"));
         assert_eq!(version_key("gs10.08.1"), vec![10, 8, 1]);
+    }
+
+    #[test]
+    fn version_tells_ghostscript_apart() {
+        assert_eq!(version(Path::new("no-such-ghostscript.exe")), None);
+        if let Some(gs) = locate() {
+            let v = version(&gs).expect("the Ghostscript found reports a version");
+            assert!(v.starts_with(char::is_numeric), "{v}");
+        }
     }
 
     #[test]
